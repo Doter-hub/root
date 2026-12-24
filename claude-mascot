@@ -61,9 +61,8 @@ STALE_S = 12 * 3600         # sessioni mai chiuse (terminale ucciso) dimenticate
 # ================================================================== sprite (pixel art)
 W, H = 24, 11               # griglia; ogni pixel = 2 px sullo schermo -> 48x22
 PX = 2
-ORANGE, ORANGE_D, EYE = "#d97757", "#b8573a", "#10241a"     # accento dei pannelli, occhi
+ACCENT, ACCENT_D, EYE = "#5fcf6f", "#3a9a50", "#10241a"     # accento dei pannelli, occhi
 GREY, GREY_D = "#6e7078", "#4a4b52"
-YELLOW, YELLOW_L, BASE = "#ffd84a", "#fff6c2", "#8a8d96"
 RED, RED_L = "#ff5f4a", "#ffc2b8"
 WHITE = "#f2efe8"
 
@@ -603,8 +602,8 @@ def cmd_set(state: str) -> None:
 
 
 # ================================================================== colori del pannello
-NEON = {"core": "#fff0ff", "pink": "#ff7ae6", "mag": "#e040fb", "vio": "#a64dff", "deep": "#6a1fd1",
-        "dark": "#2a0a5e", "cyan": "#5ef2ff", "metal": "#16141d", "metal_l": "#262233", "metal_d": "#0c0b10"}
+USER_C, REPLY_C, AI_C = "#c6f24e", "#b4f5ac", "#5fd0b0"     # tue richieste, risposte, modello locale e web
+BACK, SELECT = "#0a0f0b", "#2fa58a"                         # sfondo, testo selezionato
 
 
 _TOWER_CACHE: dict = {}
@@ -1061,8 +1060,8 @@ def cmd_watch(mini: bool = False) -> None:
     SLOT = 66                                  # sotto il personaggio: spazio per il robottino
     FONT = "JetBrainsMono Nerd Font"
     rgb = lambda h: tuple(int(h.lstrip("#")[i:i + 2], 16) / 255 for i in (0, 2, 4))  # noqa: E731
-    ICON = {"user": ("›", NEON["mag"]), "bash": ("$", "#d6dae4"), "read": ("◦", GREY), "edit": ("\uf040", ORANGE),
-            "local": ("◆", "#a99cff"), "web": ("⌕", "#a99cff"), "tool": ("·", GREY), "reply": ("✓", YELLOW),
+    ICON = {"user": ("›", USER_C), "bash": ("$", "#d6dae4"), "read": ("◦", GREY), "edit": ("\uf040", ACCENT),
+            "local": ("◆", AI_C), "web": ("⌕", AI_C), "tool": ("·", GREY), "reply": ("✓", REPLY_C),
             "sep": ("—", GREY)}
 
     act = Activity()
@@ -1172,11 +1171,11 @@ def cmd_watch(mini: bool = False) -> None:
     entry.set_name("mascot-entry")
     css = Gtk.CssProvider()
     css.load_from_data(b"""
-        #mascot-entry { background: #141414; color: #f2efe8; caret-color: #d97757;
-            border: none; border-top: 1px solid #d97757; border-radius: 0;
+        #mascot-entry { background: #101812; color: #eef5ee; caret-color: #5fcf6f;
+            border: none; border-top: 1px solid #5fcf6f; border-radius: 0;
             padding: 8px 12px; font-family: "JetBrainsMono Nerd Font"; font-size: 11px; box-shadow: none; }
         #mascot-entry:disabled { color: #6e7078; }
-        window { background: #0a0a0a; }
+        window { background: #0a0f0b; }
     """)
     Gtk.StyleContext.add_provider_for_screen(win.get_screen(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     if mini:
@@ -1317,7 +1316,7 @@ def cmd_watch(mini: bool = False) -> None:
     def draw_feed(cr):
         items = act.items
         font(cr, 11, True)
-        cr.set_source_rgb(*rgb(ORANGE)); cr.move_to(12, 21); cr.show_text("LAVORO FATTO")
+        cr.set_source_rgb(*rgb(ACCENT)); cr.move_to(12, 21); cr.show_text("LAVORO FATTO")
         font(cr, 10)
         n_ed = sum(1 for i in items if i["kind"] == "edit")
         n_cmd = sum(1 for i in items if i["kind"] == "bash")
@@ -1338,12 +1337,12 @@ def cmd_watch(mini: bool = False) -> None:
             st["rects"].append((y, y + IH, k))
             sel = k == st["sel"]
             if sel or k == st["hover"] and it["kind"] == "edit":
-                cr.set_source_rgba(*rgb(ORANGE), 0.22 if sel else 0.10)
+                cr.set_source_rgba(*rgb(ACCENT), 0.22 if sel else 0.10)
                 cr.rectangle(4, y, FW - 10, IH); cr.fill()
             ic, col = ICON.get(it["kind"], ("·", GREY))
             font(cr, 9); cr.set_source_rgb(*rgb(GREY_D)); cr.move_to(10, y + IH - 5); cr.show_text(it["t"] or "  ")
             font(cr, 11, it["kind"] == "user"); cr.set_source_rgb(*rgb(col)); cr.move_to(46, y + IH - 5); cr.show_text(ic)
-            tcol = {"user": "#f0a8ff", "edit": "#f2c4b0", "reply": "#d6dae4", "sep": GREY}.get(it["kind"], "#9a9ca4")
+            tcol = {"user": "#dcf79a", "edit": "#9fe0a8", "reply": "#d6dae4", "sep": GREY}.get(it["kind"], "#9a9ca4")
             font(cr, 10.5, it["kind"] == "user"); cr.set_source_rgb(*rgb(tcol))
             cr.move_to(60, y + IH - 5); cr.show_text(fit(cr, it["text"], FW - 74))
         cr.restore()
@@ -1353,7 +1352,7 @@ def cmd_watch(mini: bool = False) -> None:
         if total > h:                                    # barra di scorrimento
             cr.set_source_rgba(*rgb(WHITE), 0.18)
             cr.rectangle(FW - 5, TOP + st["scroll"] / total * h, 3, max(10, h / total * h)); cr.fill()
-        cr.set_source_rgb(*rgb("#2a2a2a")); cr.move_to(FW + 0.5, 6); cr.line_to(FW + 0.5, WH - BOT); cr.stroke()
+        cr.set_source_rgb(*rgb("#24332a")); cr.move_to(FW + 0.5, 6); cr.line_to(FW + 0.5, WH - BOT); cr.stroke()
 
     # ---- selezione del testo: ogni vista registra le righe disegnate, il mouse sceglie (riga, colonna)
     ts = {"key": None, "a": None, "b": None, "rows": [], "get": None, "drag": False, "ask": []}
@@ -1380,7 +1379,7 @@ def cmd_watch(mini: bool = False) -> None:
                 b = c1 if idx == l1 else len(text)
                 xa = x + cr.text_extents(text[:a]).x_advance
                 xb = x + cr.text_extents(text[:b]).x_advance + (4 if idx < l1 else 0)
-                cr.save(); cr.set_source_rgba(*rgb("#5b8cff"), 0.45)
+                cr.save(); cr.set_source_rgba(*rgb(SELECT), 0.55)
                 cr.rectangle(xa, ytop, max(0, xb - xa), h); cr.fill(); cr.restore()
         cr.move_to(x, base); cr.show_text(text)
 
@@ -1424,7 +1423,7 @@ def cmd_watch(mini: bool = False) -> None:
             st["copied"] = (len(text), time.time())
 
     def draw_reply(cr, text, x0, y0, w):
-        font(cr, 11, True); cr.set_source_rgb(*rgb(YELLOW)); cr.move_to(x0, y0); cr.show_text("✓ ultima risposta")
+        font(cr, 11, True); cr.set_source_rgb(*rgb(REPLY_C)); cr.move_to(x0, y0); cr.show_text("✓ ultima risposta")
         font(cr, 10.5); cr.set_source_rgb(*rgb("#d6dae4"))
         # larghezza reale di un carattere (monospace) per non sforare a destra
         cw = cr.text_extents("M").x_advance or 7.0
@@ -1462,7 +1461,7 @@ def cmd_watch(mini: bool = False) -> None:
             track_h = bottom - top
             bar_h = max(18.0, track_h * vis / len(lines))
             bar_y = top + (track_h - bar_h) * (start / maxscroll)
-            cr.set_source_rgba(*rgb(ORANGE), 0.5)
+            cr.set_source_rgba(*rgb(ACCENT), 0.5)
             cr.rectangle(WW - 8, bar_y, 3, bar_h); cr.fill()
 
     def _slice(lines, a, b):
@@ -1489,7 +1488,7 @@ def cmd_watch(mini: bool = False) -> None:
         return _slice(lines, (a[0], col(lines[a[0]], a[1])), (b[0], cb))
 
     def draw_screen(cr):
-        font(cr, 11, True); cr.set_source_rgb(*rgb(ORANGE)); cr.move_to(CX + 12, 21)
+        font(cr, 11, True); cr.set_source_rgb(*rgb(ACCENT)); cr.move_to(CX + 12, 21)
         cr.show_text("DOMANDA NEL TERMINALE  ·  ↑ ↓ per scegliere, Invio per confermare  ·  oppure scrivi si / no / numero + Invio  ·  Esc = annulla")
         lines = [ln for ln in st["screen"]]
         while lines and not lines[-1].strip():
@@ -1527,7 +1526,7 @@ def cmd_watch(mini: bool = False) -> None:
             return
         it = act.items[st["sel"]] if st["sel"] is not None and st["sel"] < len(act.items) else {}
         font(cr, 11, True)
-        cr.set_source_rgb(*rgb(ORANGE)); cr.move_to(CX + 12, 21); cr.show_text("LIVE" if st["live"] else "STORICO")
+        cr.set_source_rgb(*rgb(ACCENT)); cr.move_to(CX + 12, 21); cr.show_text("LIVE" if st["live"] else "STORICO")
         cr.set_source_rgb(*rgb(WHITE)); cr.move_to(CX + 82, 21)
         cr.show_text(fit(cr, Activity._short(st["file"]), WW - CX - 260))
         font(cr, 10)
@@ -1546,9 +1545,9 @@ def cmd_watch(mini: bool = False) -> None:
             y = TOP + (i - v0) * LH
             ln = i + 1
             if st["line"] <= ln < st["line"] + st["n"]:
-                cr.set_source_rgba(*rgb(ORANGE), 0.14 + 0.35 * st["flash"])
+                cr.set_source_rgba(*rgb(ACCENT), 0.14 + 0.35 * st["flash"])
                 cr.rectangle(gx - 4, y, WW - gx - 14, LH); cr.fill()
-                cr.set_source_rgb(*rgb(ORANGE)); cr.rectangle(gx - 4, y, 2, LH); cr.fill()
+                cr.set_source_rgb(*rgb(ACCENT)); cr.rectangle(gx - 4, y, 2, LH); cr.fill()
             cr.set_source_rgb(*rgb(GREY_D)); cr.move_to(gx + 2, y + LH - 4); cr.show_text(f"{ln:>5}")
             cr.set_source_rgb(*rgb("#d6dae4"))
             row_text(cr, i, gx + 52, y, LH, y + LH - 4,
@@ -1574,14 +1573,14 @@ def cmd_watch(mini: bool = False) -> None:
 
     def draw_map(cr, v0):
         n = max(len(st["lines"]), 1)                    # mappa: tutte le modifiche a questo file
-        cr.set_source_rgb(*rgb("#1c1c1c")); cr.rectangle(WW - 10, TOP, 6, WH - TOP - BOT); cr.fill()
+        cr.set_source_rgb(*rgb("#18211b")); cr.rectangle(WW - 10, TOP, 6, WH - TOP - BOT); cr.fill()
         text = "\n".join(st["lines"])
         for e in act.items:
             if e["kind"] == "edit" and e["file"] == st["file"] and e.get("new"):
                 i = text.find(e["new"])
                 if i >= 0:
                     m = text.count("\n", 0, i) + 1
-                    cr.set_source_rgba(*rgb(ORANGE), 0.9 if m == st["line"] else 0.4)
+                    cr.set_source_rgba(*rgb(ACCENT), 0.9 if m == st["line"] else 0.4)
                     cr.rectangle(WW - 10, TOP + (m - 1) / n * (WH - TOP - BOT), 6, 3); cr.fill()
         cr.set_source_rgba(*rgb(WHITE), 0.25)
         cr.rectangle(WW - 10, TOP + v0 / n * (WH - TOP - BOT), 6, max(4, VIS / n * (WH - TOP - BOT))); cr.fill()
@@ -1639,12 +1638,12 @@ def cmd_watch(mini: bool = False) -> None:
         PW, PH = 230, 104
         x0 = max(6, min(btn[0], WW - PW - 6))
         y0 = WH - BOT - PH - 4
-        cr.set_source_rgb(*rgb("#0a0a0a")); cr.rectangle(x0, y0, PW, PH); cr.fill()
-        cr.set_source_rgba(*rgb(ORANGE), 0.7); cr.set_line_width(1)
+        cr.set_source_rgb(*rgb(BACK)); cr.rectangle(x0, y0, PW, PH); cr.fill()
+        cr.set_source_rgba(*rgb(ACCENT), 0.7); cr.set_line_width(1)
         cr.rectangle(x0 + 0.5, y0 + 0.5, PW - 1, PH - 1); cr.stroke()
-        font(cr, 9, True); cr.set_source_rgb(*rgb(ORANGE)); cr.move_to(x0 + 10, y0 + 16); cr.show_text("CONSUMO SESSIONE")
+        font(cr, 9, True); cr.set_source_rgb(*rgb(ACCENT)); cr.move_to(x0 + 10, y0 + 16); cr.show_text("CONSUMO SESSIONE")
         cx, cy, r = x0 + 48, y0 + 62, 32
-        parts = [("cache", "#8a8d96"), ("write", ORANGE_D), ("input", ORANGE), ("output", YELLOW)]
+        parts = [("cache", "#8a8d96"), ("write", ACCENT_D), ("input", ACCENT), ("output", USER_C)]
         font(cr, 9)
         for i, (k, col) in enumerate(parts):       # legenda a destra della ciambella
             ly = y0 + 40 + i * 15
@@ -1662,7 +1661,7 @@ def cmd_watch(mini: bool = False) -> None:
                 cr.close_path(); cr.fill(); a += da
         else:
             cr.set_source_rgb(*rgb(GREY_D)); cr.arc(cx, cy, r, 0, 2 * math.pi); cr.fill()
-        cr.set_source_rgb(*rgb("#0a0a0a")); cr.arc(cx, cy, r * 0.55, 0, 2 * math.pi); cr.fill()   # ciambella
+        cr.set_source_rgb(*rgb(BACK)); cr.arc(cx, cy, r * 0.55, 0, 2 * math.pi); cr.fill()   # ciambella
         font(cr, 9, True); cr.set_source_rgb(*rgb(WHITE))
         t = fmt_tok(tot); cr.move_to(cx - cr.text_extents(t).x_advance / 2, cy + 3); cr.show_text(t)
 
@@ -1677,7 +1676,7 @@ def cmd_watch(mini: bool = False) -> None:
         cp = st.get("copied")
         if cp and time.time() - cp[1] < 3:
             msg = f"· copiati {cp[0]} caratteri"
-        col = {"thinking": ORANGE, "attention": RED, "done": YELLOW}.get(state, GREY)
+        col = {"thinking": ACCENT, "attention": RED, "done": REPLY_C}.get(state, GREY)
         font(cr, 9)
         cr.set_source_rgb(*rgb(col)); cr.rectangle(12, WH - 13, 6, 6); cr.fill()
         cr.set_source_rgb(*rgb(GREY)); cr.move_to(24, WH - 7); cr.show_text("Claude Code " + msg)
@@ -1686,9 +1685,9 @@ def cmd_watch(mini: bool = False) -> None:
             label = ("▾ " if st["pie"] else "▸ ") + "CONSUMO " + fmt_tok(sum(act.tok.values()))
             bw = cr.text_extents(label).x_advance + 12
             st["pie_btn"] = (bx, WH - 19, bw, 16)
-            cr.set_source_rgba(*rgb(ORANGE), 0.25 if st["pie"] else 0.10)
+            cr.set_source_rgba(*rgb(ACCENT), 0.25 if st["pie"] else 0.10)
             cr.rectangle(bx, WH - 19, bw, 16); cr.fill()
-            cr.set_source_rgb(*rgb(ORANGE)); cr.move_to(bx + 6, WH - 7); cr.show_text(label)
+            cr.set_source_rgb(*rgb(ACCENT)); cr.move_to(bx + 6, WH - 7); cr.show_text(label)
         t = ("clic o ↑ ↓: sfoglia  ·  rotella o Pag↑ Pag↓: scorri  ·  trascina e Ctrl+C: copia  ·  Fine: live  ·  Esc: chiudi" if mini else
              "clic: apri  ·  rotella: scorri  ·  trascina e Ctrl+C: copia  ·  Esc: chiudi")
         cr.move_to(WW - 16 - cr.text_extents(t).x_advance, WH - 7); cr.show_text(t)
@@ -1699,8 +1698,8 @@ def cmd_watch(mini: bool = False) -> None:
             WW = _w.get_allocated_width()
             FW = 380 if WW >= 1100 else 270     # piu' stretta quando ci sono i grafici aperti
             CX = FW + 1
-        cr.set_source_rgb(*rgb("#0a0a0a")); cr.paint()
-        cr.set_source_rgb(*rgb("#2a2a2a")); cr.set_line_width(1)
+        cr.set_source_rgb(*rgb(BACK)); cr.paint()
+        cr.set_source_rgb(*rgb("#24332a")); cr.set_line_width(1)
         cr.move_to(0, TOP - 6.5); cr.line_to(WW, TOP - 6.5); cr.stroke()
         draw_feed(cr)
         draw_code(cr)
@@ -1708,7 +1707,7 @@ def cmd_watch(mini: bool = False) -> None:
             draw_stage(cr)
             draw_pie(cr)
         footer(cr)
-        cr.set_source_rgba(*rgb(ORANGE), 0.7)
+        cr.set_source_rgba(*rgb(ACCENT), 0.7)
         cr.rectangle(0.5, 0.5, WW - 1, WH - 1); cr.stroke()
         return False
 
