@@ -6,7 +6,7 @@
 
 ![The sprout's animations: working, finished, needs you, waiting, no session](docs/states.gif)
 
-Root is a sprout, so it has roots. It's also a Linux user, so it waits for you next to a `#` prompt. It hops while Claude works, puts on sunglasses and dances when the job is done, jumps with a red exclamation mark when Claude needs your permission, and wilts when no session is open.
+Root is a sprout, so it has roots. It's also a Linux user, so it waits for you next to a `#` prompt. It hops while Claude works, dives underground and pops back up with an `OK` when the job is done, jumps with a red exclamation mark when Claude needs your permission, and wilts when no session is open.
 
 ## The big panel: Super+H
 
