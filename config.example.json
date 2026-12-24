@@ -1,0 +1,10 @@
+{
+  "workspace": 10,
+  "launchers": [
+    ["Claude Code", "claude"],
+    ["Claude Code  ·  riprendi l'ultima sessione", "claude -c"]
+  ],
+  "rofi_theme": "",
+  "robot_port": 8080,
+  "side_panel": ""
+}

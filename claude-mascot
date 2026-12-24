@@ -1,0 +1,1871 @@
+#!/usr/bin/env python3
+"""claude-mascot - Root, un germoglio in pixel art nella Waybar che mostra cosa fa Claude Code.
+
+  claude-mascot bar             modulo Waybar (continuo): stampa lo stato animato in JSON
+  claude-mascot click         clic sul personaggio: modifiche in diretta, o vai a Claude Code
+  claude-mascot watch         finestra con il file che Claude sta modificando
+  claude-mascot mini          striscia lunga e bassa sotto la barra, che non copre le finestre
+  claude-mascot tab           sposta le finestre di Claude Code sul workspace scelto in config.json
+  claude-mascot launch        menu: avvia Claude Code
+  claude-mascot hook EVENTO     chiamato dagli hook di Claude Code (legge il JSON da stdin)
+  claude-mascot shot            screenshot -> incollato nel prompt di Claude Code
+  claude-mascot paste [--tutto] incolla l'ultima risposta di Claude Code nella finestra attiva
+                                (di base l'ultimo blocco di codice, se c'e'; --tutto = tutta la risposta)
+  claude-mascot focus           porta in primo piano la finestra di Claude Code
+  claude-mascot gen             rigenera gli sprite SVG e il CSS per la Waybar
+  claude-mascot set STATO       prova manuale: idle | thinking | done | attention | off
+
+Stati: thinking (sta lavorando: saltella), done (ha finito: sboccia un fiore), attention (chiede un
+permesso: punto esclamativo rosso), idle (sessione aperta, in attesa), off (nessuna sessione: appassito).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "claude-mascot"
+SESS = RUN / "sessions"
+LAST = RUN / "last-output.txt"
+SHARE = Path.home() / ".local/share/claude-mascot"
+CSS = Path.home() / ".config/waybar/claude-mascot.css"
+SHOTS = Path.home() / "Pictures/claude"
+TERMINALS = re.compile(r"kitty|alacritty|foot|wezterm|konsole|ghostty|terminal|xterm", re.I)
+
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "claude-mascot/config.json"
+CFG = {
+    "workspace": None,         # numero: le finestre di Claude Code vengono spostate li'; null = restano dove sono
+    "launchers": [["Claude Code", "claude"], ["Claude Code  ·  riprendi l'ultima sessione", "claude -c"]],
+    "rofi_theme": "",          # file .rasi facoltativo per il menu di avvio
+    "robot_port": 8080,        # porta di llama-server, per il robottino facoltativo (llm-mascot)
+    "side_panel": "",          # nome di un altro pannello a sinistra: i nostri gli lasciano spazio
+}
+try:
+    CFG.update(json.loads(CONFIG.read_text()))
+except FileNotFoundError:
+    pass
+except (OSError, ValueError) as err:
+    print(f"claude-mascot: {CONFIG} ignorato: {err}", file=sys.stderr)
+
+FPS = 4                     # fotogrammi al secondo dell'animazione
+PRIORITY = ["attention", "thinking", "done", "idle"]
+STALE_S = 12 * 3600         # sessioni mai chiuse (terminale ucciso) dimenticate dopo 12 ore
+
+
+# ================================================================== sprite (pixel art)
+W, H = 24, 11               # griglia; ogni pixel = 2 px sullo schermo -> 48x22
+PX = 2
+ORANGE, ORANGE_D, EYE = "#d97757", "#b8573a", "#10241a"     # accento dei pannelli, occhi
+GREY, GREY_D = "#6e7078", "#4a4b52"
+YELLOW, YELLOW_L, BASE = "#ffd84a", "#fff6c2", "#8a8d96"
+RED, RED_L = "#ff5f4a", "#ffc2b8"
+WHITE = "#f2efe8"
+
+GREEN, GREEN_D, GREEN_L = "#5fcf6f", "#3a9a50", "#b4f5ac"
+LEAF, LEAF_D = "#9be84f", "#5aa836"
+CHEEK, PETAL, PETAL_L = "#ff9db0", "#ff8ac4", "#ffd0e8"
+
+# Root: un germoglio con le radici. Tre pose per schiacciarsi e allungarsi nei salti
+BODY = {
+    "normal": ["....XXXXXX....",
+               "..XXXXXXXXXX..",
+               ".XXXXXXXXXXXX.",
+               ".XXXXXXXXXXXX.",
+               ".XXXXXXXXXXXX.",
+               "..SSSSSSSSSS.."],
+    "squash": ["...XXXXXXXX...",
+               ".XXXXXXXXXXXX.",
+               "XXXXXXXXXXXXXX",
+               "XXXXXXXXXXXXXX",
+               ".SSSSSSSSSSSS."],
+    "tall":   ["....XXXXXX....",
+               "...XXXXXXXX...",
+               "..XXXXXXXXXX..",
+               "..XXXXXXXXXX..",
+               "..XXXXXXXXXX..",
+               "...SSSSSSSS..."],
+}
+ROOT, ROOT_D = "#d9b27c", "#a67c4a"
+ROOTS = {"a": (2, 5, 8, 11), "b": (3, 6, 7, 10)}     # le radichette, alternate per camminare
+# foglioline: (x, y) rispetto alla cima della testa; L chiaro, D scuro
+LEAVES = {
+    "open":  {"L": [(-3, -3), (-2, -3), (-2, -2), (2, -3), (3, -3), (2, -2)], "D": [(-1, -2), (1, -2), (0, -1)]},
+    "left":  {"L": [(-4, -2), (-3, -3), (-3, -2), (1, -4), (2, -4), (1, -3)], "D": [(-2, -2), (0, -2), (0, -1)]},
+    "right": {"L": [(-2, -4), (-1, -4), (-1, -3), (3, -3), (3, -2), (4, -2)], "D": [(0, -2), (2, -2), (0, -1)]},
+    "up":    {"L": [(-2, -4), (-2, -3), (-1, -3), (2, -4), (2, -3), (1, -3)], "D": [(-1, -2), (1, -2), (0, -1)]},
+    "wilt":  {"L": [(-3, -1), (-4, 0), (-2, -2)], "D": [(-1, -2), (0, -2), (0, -1)]},
+}
+
+
+def _mascot(px: dict, dy=0, eyes="center", blink=False, pose="normal", leaf="open", happy=False, roots="a",
+            color=GREEN, shade=GREEN_D, awake=True):
+    """Disegna il germoglio nel dizionario px[(x, y)] = colore. leaf="flower": gli sboccia un fiore."""
+    body = BODY[pose]
+    top = H - 1 - len(body) + dy                # le radici poggiano a terra, tranne nei salti
+    for i, x in enumerate(ROOTS[roots]):
+        side = -1 if i < 2 else 1
+        px[(x, top + len(body))] = ROOT if awake else GREY
+        if dy < 0:                              # in aria penzolano
+            px[(x + side * (i in (0, 3)), top + len(body) + 1)] = ROOT_D
+    for r, row in enumerate(body):
+        for c, ch in enumerate(row):
+            if ch != ".":
+                px[(c, top + r)] = shade if ch == "S" else color
+    if leaf in ("bud", "flower"):
+        px[(7, top - 1)] = LEAF_D
+        if leaf == "bud":
+            pts = {(7, top - 2): PETAL, (6, top - 2): PETAL, (7, top - 3): PETAL_L}
+        else:
+            pts = {(x, top + y): PETAL for x, y in ((6, -4), (8, -4), (5, -3), (9, -3), (6, -2), (8, -2))}
+            pts |= {(7, top - 4): PETAL_L, (6, top - 3): PETAL_L, (8, top - 3): PETAL_L,
+                    (7, top - 2): PETAL_L, (7, top - 3): YELLOW}
+        px.update(pts)
+    else:
+        for kind, col in (("L", LEAF if awake else GREY), ("D", LEAF_D if awake else GREY_D)):
+            for x, y in LEAVES[leaf][kind]:
+                px[(7 + x, top + y)] = col
+    if awake:
+        px[(4, top + 1)] = GREEN_L              # riflesso
+        px[(3, top + 1 + (pose != "squash"))] = GREEN_L
+    ey = top + 2
+    shift = {"center": 0, "left": -1, "right": 1, "up": 0}[eyes]
+    if eyes == "up":
+        ey -= 1
+    for x in ((3, 10) if happy else (4 + shift, 9 + shift)):
+        if happy:                               # occhi che ridono: ^ ^
+            for q in ((x - 1, ey + 1), (x, ey), (x + 1, ey + 1)):
+                px[q] = EYE
+        elif blink:
+            px[(x, ey + 1)] = EYE
+        else:
+            px[(x, ey)] = px[(x, ey + 1)] = EYE
+    if awake and not happy:
+        px[(6 + shift, ey + 2)] = px[(7 + shift, ey + 2)] = shade     # bocca
+    if happy:
+        px[(6, ey + 2)] = px[(7, ey + 2)] = EYE
+        px[(2, ey + 2)] = px[(11, ey + 2)] = CHEEK
+    for q in [q for q in px if not (0 <= q[0] < W and 0 <= q[1] < H)]:
+        del px[q]
+
+
+def _prompt(px: dict, cursor: bool):
+    """Il prompt di root: "#" e il cursore che lampeggia."""
+    for x, y in ((17, 4), (19, 4), (16, 5), (17, 5), (18, 5), (19, 5), (20, 5), (17, 6), (19, 6),
+                 (16, 7), (17, 7), (18, 7), (19, 7), (20, 7), (17, 8), (19, 8)):
+        px[(x, y)] = GREEN_L
+    if cursor:
+        px[(22, 8)] = px[(23, 8)] = GREEN_L
+
+
+def _check(px: dict, n: int, color=YELLOW):
+    """Segno di spunta a destra, disegnato fino al punto n."""
+    for x, y in ((16, 6), (17, 7), (18, 8), (19, 7), (20, 6), (21, 5), (22, 4))[:n]:
+        px[(x, y)] = px[(x, y - 1)] = color
+
+
+def _svg(px: dict) -> str:
+    rects = "".join(f'<rect x="{x}" y="{y}" width="1" height="1" fill="{c}"/>' for (x, y), c in sorted(px.items()))
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W * PX}" height="{H * PX}" '
+            f'viewBox="0 0 {W} {H}" shape-rendering="crispEdges">{rects}</svg>\n')
+
+
+# in attesa: respira, si guarda intorno, sbatte le palpebre, muove le foglie, fa un saltello
+IDLE = [dict(), dict(), dict(leaf="left"), dict(leaf="left"), dict(), dict(blink=True), dict(leaf="right"),
+        dict(leaf="right"), dict(), dict(eyes="left", leaf="left"), dict(eyes="left", roots="b"), dict(eyes="left"),
+        dict(eyes="right", leaf="right"), dict(eyes="right", roots="b"), dict(blink=True), dict(),
+        dict(pose="squash"), dict(pose="tall", leaf="up", dy=-1), dict(pose="squash"), dict(),
+        dict(eyes="up"), dict(eyes="up", leaf="up"), dict(blink=True), dict()]
+# un passo: si schiaccia, salta, ricade (usato anche nel pannello mentre va verso la riga modificata)
+HOP = [dict(pose="squash", leaf="open"), dict(pose="tall", leaf="up", dy=-1),
+       dict(pose="normal", leaf="up", dy=-1), dict(pose="normal", leaf="open", roots="b")]
+
+
+def frames() -> dict[str, list[dict]]:
+    out: dict[str, list[dict]] = {k: [] for k in ("thinking", "idle", "done", "attention", "off")}
+    for i in range(8):                          # al lavoro: saltella e conta i puntini
+        px: dict = {}
+        _mascot(px, eyes="up" if i < 4 else "right", **HOP[i % 4])
+        for k in range(i % 4):
+            for q in ((16, 7), (17, 7), (16, 8), (17, 8)):
+                px[(q[0] + 3 * k, q[1])] = GREEN_L
+        out["thinking"].append(px)
+    for i, kw in enumerate(IDLE):
+        px = {}
+        _mascot(px, **kw)
+        _prompt(px, i // 2 % 2 == 0)
+        out["idle"].append(px)
+    for i in range(16):                         # ha finito: sboccia il fiore, poi festeggia
+        px = {}
+        if i < 2:
+            _mascot(px, leaf="bud", pose="squash", happy=True)
+        else:
+            hop = i in (6, 12)
+            _mascot(px, leaf="flower", happy=True, pose="squash" if i in (5, 7, 11, 13) else "normal")
+            if hop:
+                px[(1, 3)] = px[(12, 2)] = PETAL_L
+        _check(px, 2 + 2 * i if i < 3 else 7)
+        for q in (((15, 2), (23, 8)), ((19, 1), (22, 9)), (), ())[i // 2 % 4]:
+            px[q] = YELLOW_L                    # scintille
+        out["done"].append(px)
+    for i in range(4):                          # ha bisogno di te: salta e lampeggia un "!"
+        px = {}
+        _mascot(px, eyes="up", **HOP[(0, 1, 0, 3)[i]])
+        col = RED if i % 2 == 0 else RED_L
+        for y in (1, 2, 3, 4, 5, 6, 8, 9):
+            px[(18, y)] = px[(19, y)] = col
+        out["attention"].append(px)
+    for i in range(6):                          # nessuna sessione: appassito, dorme
+        px = {}
+        _mascot(px, blink=True, leaf="wilt", color=GREY, shade=GREY_D, awake=False,
+                pose="squash" if i >= 3 else "normal")
+        zy = 6 - i
+        for x, y in ((17, 0), (18, 0), (19, 0), (20, 0), (19, 1), (18, 2), (17, 3), (18, 3), (19, 3), (20, 3)):
+            if 0 <= y + zy < H:
+                px[(x, y + zy)] = GREY
+        out["off"].append(px)
+    return out
+
+
+def cmd_gen() -> None:
+    SHARE.mkdir(parents=True, exist_ok=True)
+    css = ["/* generato da claude-mascot gen: non modificare a mano */",
+           "#custom-claude { min-width: %dpx; padding: 0 6px; background-repeat: no-repeat;" % (W * PX),
+           "  background-position: center; background-size: %dpx %dpx; }" % (W * PX, H * PX)]
+    for old in SHARE.glob("*-*.svg"):
+        old.unlink()                            # sprite di versioni precedenti
+    for state, fr in frames().items():
+        for i, px in enumerate(fr):
+            f = SHARE / f"{state}-{i}.svg"
+            f.write_text(_svg(px))
+            css.append(f'#custom-claude.{state}-{i} {{ background-image: url("file://{f}"); }}')
+    CSS.write_text("\n".join(css) + "\n")
+    print(f"sprite in {SHARE}, css in {CSS}")
+
+
+# ================================================================== stato delle sessioni
+def _read_sessions() -> dict[str, dict]:
+    out = {}
+    now = time.time()
+    for f in SESS.glob("*.json") if SESS.exists() else []:
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if now - d.get("t", 0) > STALE_S or not _pid_alive(d.get("pid")):
+            f.unlink(missing_ok=True)
+            continue
+        out[f.stem] = d
+    return out
+
+
+def _pid_alive(pid) -> bool:
+    if not pid:
+        return True
+    return Path(f"/proc/{pid}").exists()
+
+
+def current_state() -> tuple[str, dict]:
+    ss = _read_sessions()
+    if not ss:
+        return ("idle", {}) if claude_pids() else ("off", {})
+    best = min(ss.values(), key=lambda d: PRIORITY.index(d.get("state", "idle"))
+               if d.get("state") in PRIORITY else 99)
+    return best.get("state", "idle"), best
+
+
+TIPS = {"thinking": "Claude Code sta lavorando...",
+        "done": "Claude Code ha finito",
+        "attention": "Claude Code chiede un permesso",
+        "idle": "Claude Code in attesa",
+        "off": "nessuna sessione di Claude Code"}
+
+
+def cmd_bar() -> None:
+    n = {k: len(v) for k, v in frames().items()}
+    i = 0
+    last = None
+    while True:
+        state, d = current_state()
+        k = i % n[state]
+        tip = TIPS[state]
+        if d.get("since"):
+            tip += time.strftime(" (dalle %H:%M)", time.localtime(d["since"]))
+        if d.get("cwd"):
+            tip += f"\\n{d['cwd']}"
+        tip += "\\n\\nclic: dove lavora + scrivi a Claude"
+        line = '{"text": " ", "class": "%s-%d", "tooltip": "%s"}' % (state, k, tip.replace('"', "'"))
+        if line != last:
+            try:
+                print(line, flush=True)
+            except BrokenPipeError:
+                return
+            last = line
+        i += 1
+        time.sleep(1 / FPS)
+
+
+def _claude_pid() -> int | None:
+    """PID del processo 'claude' che ha lanciato l'hook (risalendo i genitori)."""
+    pid = os.getppid()
+    for _ in range(6):
+        try:
+            if Path(f"/proc/{pid}/comm").read_text().strip() == "claude":
+                return pid
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+    return None
+
+
+def _last_text(data: dict) -> str:
+    """Ultima risposta testuale di Claude: dal campo dell'hook o dal transcript."""
+    txt = data.get("last_assistant_message")
+    if isinstance(txt, str) and txt.strip():
+        return txt
+    tp = data.get("transcript_path")
+    if not tp or not Path(tp).exists():
+        return ""
+    for _ in range(3):                    # il transcript puo' essere scritto un attimo dopo
+        lines = Path(tp).read_text(errors="replace").splitlines()
+        parts: list[str] = []
+        for ln in reversed(lines):
+            try:
+                e = json.loads(ln)
+            except ValueError:
+                continue
+            if e.get("type") == "user":
+                break
+            if e.get("type") != "assistant":
+                continue
+            content = (e.get("message") or {}).get("content") or []
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            if any(c.get("type") == "tool_use" for c in content) and parts:
+                break                     # solo il testo dopo l'ultimo uso di uno strumento
+            texts = [c.get("text", "") for c in content if c.get("type") == "text"]
+            if texts:
+                parts.insert(0, "\n".join(texts))
+        if parts:
+            return "\n\n".join(parts)
+        time.sleep(0.3)
+    return ""
+
+
+def cmd_hook(event: str) -> None:
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        data = {}
+    sid = re.sub(r"[^A-Za-z0-9_-]", "", str(data.get("session_id") or "default"))[:80]
+    SESS.mkdir(parents=True, exist_ok=True)
+    f = SESS / f"{sid}.json"
+    if event == "SessionEnd":
+        f.unlink(missing_ok=True)
+        return
+    try:
+        cur = json.loads(f.read_text())
+    except (OSError, ValueError):
+        cur = {}
+    state = {"SessionStart": "idle", "UserPromptSubmit": "thinking", "PreToolUse": "thinking",
+             "PostToolUse": "thinking", "Stop": "done", "SubagentStop": None,
+             "Notification": None}.get(event)
+    if event == "Notification":
+        msg = str(data.get("message", "")).lower()
+        ntype = str(data.get("notification_type", "")).lower()
+        if "permission" in msg or "permission" in ntype or "approv" in msg:
+            state = "attention"
+    if event == "SessionStart" and cur.get("state") in ("thinking", "attention"):
+        state = None                       # /clear o resume durante un lavoro: non toccare
+    if state is None:
+        return
+    if event == "PostToolUse":
+        try:
+            _record_edit(data)
+        except Exception:
+            pass
+    if event == "Stop":
+        txt = _last_text(data)
+        if txt:
+            LAST.write_text(txt)
+    if state != cur.get("state"):
+        cur["since"] = time.time()
+    cur.update(state=state, t=time.time(), cwd=data.get("cwd", cur.get("cwd", "")))
+    if data.get("transcript_path"):
+        cur["transcript"] = data["transcript_path"]
+    pid = _claude_pid()
+    if pid:
+        cur["pid"] = pid
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cur))
+    tmp.replace(f)
+    if event == "SessionStart" and WS_CLAUDE and data.get("source", "startup") in ("startup", "resume") and pid:
+        try:
+            c = window_of(pid)
+            if c and c.get("workspace", {}).get("id") != WS_CLAUDE:
+                _move_ws(c, follow=not os.environ.get("CLAUDE_MASCOT_QUIET"))
+        except Exception:
+            pass
+
+
+# ================================================================== Hyprland
+def _hypr_json(*args) -> object:
+    try:
+        return json.loads(subprocess.run(["hyprctl", *args, "-j"], capture_output=True,
+                                         text=True, timeout=2).stdout or "null")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _dispatch(expr: str, classic: list[str] | None = None) -> None:
+    out = subprocess.run(["hyprctl", "dispatch", expr], capture_output=True, text=True).stdout
+    if "ok" not in out and classic:
+        subprocess.run(["hyprctl", "dispatch", *classic], capture_output=True)
+
+
+def _shortcut(mods: str, key: str) -> None:
+    _dispatch(f'hl.dsp.send_shortcut({{ mods = "{mods}", key = "{key}" }})',
+              ["sendshortcut", f"{mods.replace(' + ', ' ')}, {key}, activewindow"])
+
+
+def _children() -> dict[int, list[int]]:
+    tree: dict[int, list[int]] = {}
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            ppid = int((p / "stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        tree.setdefault(ppid, []).append(int(p.name))
+    return tree
+
+
+def _has_claude(pid: int, tree: dict[int, list[int]]) -> bool:
+    stack = list(tree.get(pid, []))
+    while stack:
+        q = stack.pop()
+        try:
+            if Path(f"/proc/{q}/comm").read_text().strip() == "claude":
+                return True
+        except OSError:
+            pass
+        stack += tree.get(q, [])
+    return False
+
+
+def claude_window() -> dict | None:
+    """La finestra del terminale in cui gira Claude Code (la piu' recente se sono piu' d'una)."""
+    clients = _hypr_json("clients") or []
+    tree = _children()
+    found = [c for c in clients if TERMINALS.search(c.get("class", "")) and _has_claude(c.get("pid", -1), tree)]
+    if not found:
+        return None
+    return min(found, key=lambda c: c.get("focusHistoryID", 99))
+
+
+WS_CLAUDE = CFG["workspace"]                # workspace dedicato a Claude Code, oppure None
+
+
+def _ancestors(pid: int) -> set[int]:
+    out = set()
+    for _ in range(40):
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if pid <= 1:
+            break
+        out.add(pid)
+    return out
+
+
+def window_of(pid: int) -> dict | None:
+    """Finestra (terminale) che contiene il processo pid; a parita' la piu' recente."""
+    anc = _ancestors(pid)
+    found = [c for c in (_hypr_json("clients") or []) if c.get("pid") in anc]
+    return min(found, key=lambda c: c.get("focusHistoryID", 99)) if found else None
+
+
+def _move_ws(c: dict, follow: bool = True) -> None:
+    f = "true" if follow else "false"
+    _dispatch(f"hl.dsp.window.move({{ workspace = {WS_CLAUDE}, follow = {f}, window = 'address:{c['address']}' }})",
+              ["movetoworkspace" if follow else "movetoworkspacesilent", f"{WS_CLAUDE},address:{c['address']}"])
+
+
+def claude_pids() -> list[int]:
+    out = []
+    for p in Path("/proc").iterdir():
+        if p.name.isdigit():
+            try:
+                if (p / "comm").read_text().strip() == "claude":
+                    out.append(int(p.name))
+            except OSError:
+                pass
+    return out
+
+
+def cmd_tab() -> None:
+    """Sposta sul workspace scelto in config.json le finestre in cui gira Claude Code."""
+    if not WS_CLAUDE:
+        sys.exit(f"imposta \"workspace\" in {CONFIG}")
+    seen = set()
+    for pid in claude_pids():
+        c = window_of(pid)
+        if c and c["address"] not in seen:
+            seen.add(c["address"])
+            if c.get("workspace", {}).get("id") != WS_CLAUDE:
+                _move_ws(c, follow=False)
+    print(f"{len(seen)} finestre su workspace {WS_CLAUDE}")
+
+
+def _focus(c: dict) -> None:
+    _dispatch(f"hl.dsp.focus({{ window = 'address:{c['address']}' }})",
+              ["focuswindow", f"address:{c['address']}"])
+
+
+def _notify(msg: str, body: str = "") -> None:
+    if shutil.which("notify-send"):
+        subprocess.Popen(["notify-send", "-a", "claude", "-t", "2500", msg, body])
+
+
+def _copy(text: str, mime: str | None = None) -> None:
+    cmd = ["wl-copy"] + (["--type", mime] if mime else [])
+    subprocess.run(cmd, input=text.encode(), check=False)
+    time.sleep(0.12)
+
+
+def cmd_focus() -> None:
+    c = claude_window()
+    if c:
+        _focus(c)
+    else:
+        _notify("Claude Code", "nessuna finestra di Claude Code aperta")
+
+
+def cmd_shot() -> None:
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    f = SHOTS / time.strftime("shot-%Y%m%d-%H%M%S.png")
+    r = subprocess.run(["grimblast", "save", "screen", str(f)], capture_output=True, text=True)
+    if r.returncode != 0 or not f.exists():
+        _notify("screenshot fallito", r.stderr.strip()[:200])
+        return
+    c = claude_window()
+    _copy(f"{f} ")
+    if not c:
+        _notify("screenshot salvato", f"{f}\nnessuna sessione di Claude Code: percorso copiato negli appunti")
+        return
+    _focus(c)
+    time.sleep(0.2)
+    _shortcut("CTRL + SHIFT", "V")          # incolla il percorso nel prompt di Claude Code
+    _notify("screenshot mandato a Claude Code", "scrivi la domanda e premi Invio")
+
+
+def pick_output(text: str, everything: bool) -> str:
+    """Di base l'ultimo blocco di codice (i comandi da eseguire); se non c'e', tutta la risposta."""
+    if not everything:
+        blocks = re.findall(r"```[^\n`]*\n(.*?)```", text, re.S)
+        if blocks:
+            return blocks[-1].strip("\n")
+    return text.strip()
+
+
+def cmd_paste(everything: bool) -> None:
+    if not LAST.exists():
+        _notify("niente da incollare", "Claude Code non ha ancora finito una risposta")
+        return
+    out = pick_output(LAST.read_text(), everything)
+    if not out:
+        _notify("niente da incollare", "l'ultima risposta e' vuota")
+        return
+    _copy(out)
+    act = _hypr_json("activewindow") or {}
+    if TERMINALS.search(str(act.get("class", ""))):
+        _shortcut("CTRL + SHIFT", "V")
+    else:
+        _shortcut("CTRL", "V")
+    first = out.splitlines()[0][:60] if out else ""
+    _notify("incollato da Claude Code", first)
+
+
+def cmd_set(state: str) -> None:
+    SESS.mkdir(parents=True, exist_ok=True)
+    f = SESS / "manual.json"
+    if state == "off":
+        f.unlink(missing_ok=True)
+        return
+    f.write_text(json.dumps({"state": state, "t": time.time(), "since": time.time()}))
+
+
+# ================================================================== colori del pannello
+NEON = {"core": "#fff0ff", "pink": "#ff7ae6", "mag": "#e040fb", "vio": "#a64dff", "deep": "#6a1fd1",
+        "dark": "#2a0a5e", "cyan": "#5ef2ff", "metal": "#16141d", "metal_l": "#262233", "metal_d": "#0c0b10"}
+
+
+_TOWER_CACHE: dict = {}
+
+
+# ================================================================== lo spirito di cristallo (l'utente)
+# ================================================================== modifiche in diretta
+EDITS = RUN / "edits.json"
+WATCH_PID = RUN / "watch.pid"
+MINI_PID = RUN / "watch-mini.pid"
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+
+
+def _record_edit(data: dict) -> None:
+    """Dopo una modifica di Claude: file e riga, per la finestra 'watch'."""
+    tool = data.get("tool_name", "")
+    if tool not in EDIT_TOOLS:
+        return
+    ti = data.get("tool_input") or {}
+    f = ti.get("file_path") or ti.get("notebook_path")
+    if not f:
+        return
+    new = ti.get("new_string") or ""
+    if tool == "MultiEdit" and ti.get("edits"):
+        new = (ti["edits"][-1] or {}).get("new_string", "")
+    line, n = 1, 1
+    try:
+        text = Path(f).read_text(errors="replace")
+        if tool == "Write":
+            n = min(text.count("\n") + 1, 30)
+        elif new and (i := text.find(new)) >= 0:
+            line, n = text.count("\n", 0, i) + 1, new.count("\n") + 1
+    except OSError:
+        pass
+    try:
+        d = json.loads(EDITS.read_text())
+    except (OSError, ValueError):
+        d = {"edits": []}
+    d["edits"] = (d.get("edits", []) + [{"file": f, "line": line, "n": n, "t": time.time(),
+                                         "tool": tool, "sid": data.get("session_id", "")}])[-40:]
+    tmp = EDITS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d))
+    tmp.replace(EDITS)
+
+
+def _watch_running(pidf: Path | None = None) -> int | None:
+    try:
+        pid = int((pidf or WATCH_PID).read_text())
+        if b"claude-mascot" in Path(f"/proc/{pid}/cmdline").read_bytes():
+            return pid
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _kitty_target() -> tuple[str, str] | None:
+    """(socket, id finestra) del kitty in cui gira la sessione di Claude Code piu' recente,
+    se quel kitty accetta comandi dal socket privato (listen_on in kitty.conf)."""
+    pids = [d.get("pid") for _, d in sorted(_read_sessions().items(), key=lambda kv: -kv[1].get("t", 0))]
+    for pid in [x for x in pids if x] + claude_pids():
+        try:
+            env = dict(kv.split("=", 1) for kv in
+                       Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0") if "=" in kv)
+        except OSError:
+            continue
+        sock, wid = env.get("KITTY_LISTEN_ON", ""), env.get("KITTY_WINDOW_ID", "")
+        if sock.startswith("unix:") and wid and Path(sock[5:]).exists():
+            return sock, wid
+    return None
+
+
+HINT_RE = re.compile(r"enter to (confirm|select)|esc to (cancel|exit|go back)|↑/↓|arrow keys", re.I)
+NUM_RE = re.compile(r"^(\d+)\.\s+")
+
+
+def parse_menu(lines: list[str]) -> tuple[list[str], int] | None:
+    """Menu a scelte in fondo al terminale (fiducia della cartella, permessi): (opzioni, indice di ❯).
+    Le opzioni sono le righe attaccate a quella con ❯, fino a una riga vuota."""
+    tail = [ln.replace("\xa0", " ") for ln in lines][-30:]
+    clean = [re.sub(r"^[\s│|]*", "", ln).rstrip(" │|") for ln in tail]
+    cur = next((k for k in range(len(clean) - 1, -1, -1)
+                if clean[k].startswith("❯") and clean[k][1:].strip()), None)
+    if cur is None:
+        return None
+    a = cur
+    while a > 0 and clean[a - 1].strip() and not set(clean[a - 1].strip()) <= set("─━-_"):
+        a -= 1
+    b = cur
+    while b + 1 < len(clean) and clean[b + 1].strip() and not set(clean[b + 1].strip()) <= set("─━-_"):
+        b += 1
+    rows = [(k, clean[k].lstrip("❯ ").strip()) for k in range(a, b + 1)]
+    if sum(1 for _, o in rows if NUM_RE.match(o)) >= 2:
+        rows = [(k, o) for k, o in rows if NUM_RE.match(o)]       # solo le opzioni numerate
+    else:
+        rows = [(k, o) for k, o in rows if k == cur or not o.endswith("?")]  # via la domanda
+    opts = [o for _, o in rows]
+    a = rows[0][0] if rows and rows[0][0] <= cur else cur
+    numbered = len(opts) >= 2 and all(NUM_RE.match(o) for o in opts[:2])
+    hint = any(HINT_RE.search(ln) for ln in clean[cur:])
+    if len(opts) < 2 or not (numbered or hint):
+        return None
+    return opts, cur - a
+
+
+def _kitty_of(pid: int) -> tuple[str, str] | None:
+    try:
+        env = dict(kv.split("=", 1) for kv in
+                   Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0") if "=" in kv)
+    except OSError:
+        return None
+    sock, wid = env.get("KITTY_LISTEN_ON", ""), env.get("KITTY_WINDOW_ID", "")
+    return (sock, wid) if sock.startswith("unix:") and wid and Path(sock[5:]).exists() else None
+
+
+def menu_target() -> tuple[tuple[str, str], list[str]] | None:
+    """Il terminale di Claude Code che mostra un menu (fiducia, permesso), cercando dal processo
+    piu' recente: se ci sono piu' Claude aperti non sbaglia finestra."""
+    if not shutil.which("kitty"):
+        return None
+    seen = set()
+    def started(q):
+        try:
+            return int(Path(f"/proc/{q}/stat").read_text().rsplit(")", 1)[1].split()[19])
+        except (OSError, IndexError, ValueError):
+            return 0
+    for pid in sorted(claude_pids(), key=started, reverse=True):
+        kt = _kitty_of(pid)
+        if not kt or kt in seen:
+            continue
+        seen.add(kt)
+        lines = screen_text(kt)
+        if lines and parse_menu(lines):
+            return kt, lines
+    return None
+
+
+def send_keys(text: str, kt: tuple[str, str] | None = None) -> bool:
+    """Risponde a un menu del terminale senza cambiare finestra.
+    vuoto = Invio sulla scelta evidenziata · esc = annulla · su/giu = sposta ·
+    un numero o una parola dell'opzione (si/yes, no...) = va su quell'opzione e conferma."""
+    if kt is None:
+        mt = menu_target()
+        kt = mt[0] if mt else (_kitty_target() if shutil.which("kitty") else None)
+    if not kt:
+        return False
+
+    def key(k):
+        return subprocess.run(["kitty", "@", "--to", kt[0], "send-key", "--match", f"id:{kt[1]}", k],
+                              capture_output=True).returncode == 0
+    t = text.strip().lower()
+    if t == "":
+        return key("enter")
+    if t in ("esc", "annulla"):
+        return key("escape")
+    if t in ("su", "up", "giu", "giù", "down", "left", "right", "escape", "tab"):
+        return key({"su": "up", "giu": "down", "giù": "down"}.get(t, t))
+    m = parse_menu(screen_text(kt))
+    if not m:
+        return False
+    opts, cur = m
+    low = [NUM_RE.sub("", o).lower() for o in opts]
+    syn = {"si": "yes", "sì": "yes", "s": "yes", "y": "yes", "ok": "yes", "n": "no"}
+    t = syn.get(t, t)
+    tgt = None
+    if t.isdigit():
+        tgt = next((k for k, o in enumerate(opts) if NUM_RE.match(o) and NUM_RE.match(o).group(1) == t),
+                   int(t) - 1 if 0 < int(t) <= len(opts) else None)
+    if tgt is None:
+        tgt = next((k for k, o in enumerate(low) if o.startswith(t)), None)
+    if tgt is None:
+        tgt = next((k for k, o in enumerate(low) if t in o), None)
+    if tgt is None:
+        return False
+    for _ in range(abs(tgt - cur)):
+        key("down" if tgt > cur else "up")
+        time.sleep(0.05)
+    time.sleep(0.1)
+    return key("enter")
+
+
+def screen_text(kt: tuple[str, str] | None = None) -> list[str]:
+    """Righe visibili del terminale di Claude Code (vuoto se non si puo' leggere)."""
+    kt = kt or (_kitty_target() if shutil.which("kitty") else None)
+    if not kt:
+        return []
+    r = subprocess.run(["kitty", "@", "--to", kt[0], "get-text", "--match", f"id:{kt[1]}"],
+                       capture_output=True, text=True, timeout=2)
+    return r.stdout.rstrip().split("\n") if r.returncode == 0 else []
+
+
+def send_text(text: str) -> bool:
+    """Scrive text nel prompt di Claude Code e preme Invio.
+    Se kitty ha il socket privato: direttamente, senza cambiare finestra.
+    Altrimenti (kitty avviato prima della modifica a kitty.conf): passa un attimo dalla finestra di Claude."""
+    kt = _kitty_target() if shutil.which("kitty") else None
+    if kt:
+        sock, wid = kt
+        r1 = subprocess.run(["kitty", "@", "--to", sock, "send-text", "--match", f"id:{wid}",
+                             "--bracketed-paste=enable", "--stdin"], input=text.encode(), capture_output=True)
+        time.sleep(0.15)
+        r2 = subprocess.run(["kitty", "@", "--to", sock, "send-key", "--match", f"id:{wid}", "enter"],
+                            capture_output=True)
+        if r1.returncode == 0 and r2.returncode == 0:
+            return True
+    c = claude_window()
+    if c is None:
+        _notify("Claude Code non trovato", "nessun terminale con Claude Code aperto")
+        return False
+    prev = (_hypr_json("activewindow") or {}).get("address")
+    old = subprocess.run(["wl-paste", "-n", "-t", "text/plain"], capture_output=True).stdout \
+        if shutil.which("wl-paste") else b""
+    _copy(text)
+    _focus(c)
+    time.sleep(0.15)
+    _shortcut("CTRL + SHIFT", "V")
+    time.sleep(0.25)
+    _shortcut("", "Return")
+    time.sleep(0.15)
+    if prev and prev != c["address"]:
+        _dispatch(f"hl.dsp.focus({{ window = 'address:{prev}' }})", ["focuswindow", f"address:{prev}"])
+    if old:
+        subprocess.run(["wl-copy"], input=old, check=False)
+    return True
+
+
+def cmd_mini() -> None:
+    """Super+J: apre/chiude la striscia del codice (solo codice, niente personaggi).
+    Se Claude Code non gira, prima chiede cosa avviare e lo apre senza spostarti."""
+    if not claude_pids() and not _watch_running(MINI_PID) and not _watch_running():
+        if not cmd_launch(quiet=True):
+            return
+    pid = _watch_running(MINI_PID)
+    if pid:
+        os.kill(pid, 15)
+        return
+    other = _watch_running()                   # c'e' il pannello grande (Super+H): lo sostituisce
+    if other:
+        os.kill(other, 15)
+    subprocess.Popen([sys.argv[0], "watch", "--mini"], start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+BIN = Path.home() / ".local/bin"
+
+
+def _launch_choices() -> list[tuple[str, str]]:
+    """(voce del menu, comando shell) per avviare Claude Code."""
+    return [(str(label), str(cmd)) for label, cmd in CFG["launchers"]]
+
+
+def cmd_launch(quiet: bool = False) -> bool:
+    """Chiede cosa avviare (rofi) e apre un kitty con Claude Code sul workspace scelto.
+    quiet: lo apre senza spostarti (lo guidi dal pannello)."""
+    choices = _launch_choices()
+    cmd = ["rofi", "-dmenu", "-i", "-no-custom", "-format", "i", "-p", "avvia"]
+    if CFG["rofi_theme"]:
+        cmd += ["-theme", str(Path(CFG["rofi_theme"]).expanduser())]
+    r = subprocess.run(cmd, input="\n".join(lbl for lbl, _ in choices), capture_output=True, text=True)
+    try:
+        label, sh = choices[int(r.stdout.strip())]
+    except (ValueError, IndexError):
+        return False                           # Esc: non avvia niente
+    # alla fine (o se fallisce) resta una shell, cosi' si vedono gli errori
+    RUN.mkdir(parents=True, exist_ok=True)
+    sf = RUN / "launch.sh"
+    sf.write_text(f'cd ~\nprintf "\\033]2;%s\\007" {shlex.quote(label)}\n'
+                  + ("export CLAUDE_MASCOT_QUIET=1\n" if quiet else "")
+                  + f'{sh}\necho; echo {shlex.quote("[" + label + " terminato]")}\nexec "${{SHELL:-bash}}" -i\n')
+    run = f"kitty --class claude-code bash {sf}"
+    if WS_CLAUDE:
+        ws = f"{WS_CLAUDE} silent" if quiet else str(WS_CLAUDE)
+        _dispatch(f'hl.dsp.exec_cmd("{run}", {{ workspace = "{ws}" }})', ["exec", f"[workspace {ws}] {run}"])
+    else:
+        _dispatch(f'hl.dsp.exec_cmd("{run}")', ["exec", run])
+    if quiet:                                  # aspetta che parta, cosi' il pannello lo trova
+        for _ in range(40):
+            if claude_pids():
+                break
+            time.sleep(0.1)
+    return True
+
+
+def cmd_click() -> None:
+    """Clic sul personaggio: se Claude Code non gira chiede cosa avviare, altrimenti
+    apre/chiude la finestra 'watch' (dove lavora + casella per scrivere)."""
+    if not claude_pids() and not _watch_running() and not _watch_running(MINI_PID):
+        if not cmd_launch(quiet=True):
+            return
+    pid = _watch_running()
+    if pid:
+        os.kill(pid, 15)
+        return
+    other = _watch_running(MINI_PID)           # c'e' la striscia (Super+J): la sostituisce
+    if other:
+        os.kill(other, 15)
+    subprocess.Popen([sys.argv[0], "watch"], start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _transcript_path() -> Path | None:
+    """Transcript della sessione di Claude Code attiva piu' di recente."""
+    ss = _read_sessions()
+    for sid, d in sorted(ss.items(), key=lambda kv: -kv[1].get("t", 0)):
+        tp = d.get("transcript")
+        if tp and Path(tp).exists():
+            return Path(tp)
+        for f in (Path.home() / ".claude/projects").glob(f"*/{sid}.jsonl"):
+            return f
+    fs = sorted((Path.home() / ".claude/projects").glob("*/*.jsonl"), key=lambda f: f.stat().st_mtime)
+    return fs[-1] if fs else None
+
+
+class Activity:
+    """Legge il transcript (a pezzi, solo le righe nuove) e ne fa una cronologia leggibile."""
+
+    def __init__(self):
+        self.path: Path | None = None
+        self.pos = 0
+        self.items: list[dict] = []     # {kind, text, t, file?, new?}
+        self.last_reply = ""
+        self.tok = {"cache": 0, "write": 0, "input": 0, "output": 0}   # token della sessione
+        self.ctx = 0                     # contesto occupato all'ultima risposta
+        self._mids: set = set()
+
+    def _hm(self, ts: str) -> str:
+        try:
+            from datetime import datetime
+            return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%H:%M")
+        except (ValueError, AttributeError):
+            return ""
+
+    @staticmethod
+    def _short(p: str) -> str:
+        return p.replace(str(Path.home()), "~", 1)
+
+    def _tool(self, b: dict, hm: str) -> dict:
+        n, i = b.get("name", ""), b.get("input") or {}
+        f = i.get("file_path") or i.get("notebook_path") or ""
+        if n in ("Edit", "MultiEdit", "Write", "NotebookEdit"):
+            new = i.get("new_string") or ""
+            if n == "MultiEdit" and i.get("edits"):
+                new = (i["edits"][-1] or {}).get("new_string", "")
+            return dict(kind="edit", text=("scrive " if n == "Write" else "modifica ") + Path(f).name,
+                        file=f, new=new, write=n == "Write", t=hm, detail=self._short(f))
+        if n == "Bash":
+            d = i.get("description") or i.get("command", "")
+            return dict(kind="bash", text=d.split("\n")[0], t=hm, detail=i.get("command", "")[:200])
+        if n == "Read":
+            return dict(kind="read", text="legge " + Path(f).name, t=hm, detail=self._short(f))
+        if n in ("Grep", "Glob"):
+            return dict(kind="read", text="cerca " + str(i.get("pattern", ""))[:60], t=hm)
+        if n.startswith("mcp__locale__"):
+            q = i.get("compito") or i.get("domanda") or i.get("file") or ""
+            return dict(kind="local", text="modello locale: " + str(q).split("\n")[0], t=hm)
+        if n in ("WebSearch", "WebFetch"):
+            return dict(kind="web", text="web: " + str(i.get("query") or i.get("url") or ""), t=hm)
+        return dict(kind="tool", text=n.replace("mcp__", "").replace("__", " "), t=hm)
+
+    def update(self) -> bool:
+        p = _transcript_path()
+        if p is None:
+            return False
+        if p != self.path:
+            self.path, self.pos, self.items, self.last_reply = p, 0, [], ""
+            self.tok = dict.fromkeys(self.tok, 0); self.ctx = 0; self._mids = set()
+        try:
+            size = p.stat().st_size
+            if size < self.pos:
+                self.pos, self.items = 0, []
+            if size == self.pos:
+                return False
+            with p.open("rb") as fh:
+                fh.seek(self.pos)
+                chunk = fh.read()
+        except OSError:
+            return False
+        end = chunk.rfind(b"\n") + 1          # solo righe complete
+        self.pos += end
+        for ln in chunk[:end].splitlines():
+            try:
+                e = json.loads(ln)
+            except ValueError:
+                continue
+            if e.get("isSidechain") or e.get("isMeta") or e.get("type") not in ("user", "assistant"):
+                continue
+            hm = self._hm(e.get("timestamp", ""))
+            msg = e.get("message") or {}
+            u, mid = msg.get("usage"), msg.get("id")
+            if e["type"] == "assistant" and isinstance(u, dict) and mid not in self._mids:
+                self._mids.add(mid)               # ogni risposta e' spezzata in piu' righe: conta una volta
+                c, w, i = (u.get(k) or 0 for k in ("cache_read_input_tokens",
+                                                   "cache_creation_input_tokens", "input_tokens"))
+                self.tok["cache"] += c; self.tok["write"] += w; self.tok["input"] += i
+                self.tok["output"] += u.get("output_tokens") or 0
+                self.ctx = c + w + i
+            content = msg.get("content")
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            for b in content or []:
+                if not isinstance(b, dict):
+                    continue
+                if e["type"] == "user" and b.get("type") == "text":
+                    txt = b.get("text", "").strip()
+                    if not txt or txt.startswith("<"):
+                        continue
+                    if txt.startswith("This session is being continued"):
+                        self.items.append(dict(kind="sep", text="conversazione riassunta", t=hm))
+                        continue
+                    txt = " ".join(txt.split())
+                    if any(i["kind"] == "user" and i["text"] == txt for i in self.items[-6:]):
+                        continue                  # la stessa richiesta registrata due volte
+                    self.items.append(dict(kind="user", text=txt, t=hm))
+                elif e["type"] == "assistant" and b.get("type") == "tool_use":
+                    self.items.append(self._tool(b, hm))
+                elif e["type"] == "assistant" and b.get("type") == "text" and b.get("text", "").strip():
+                    txt = b["text"].strip()
+                    self.last_reply = txt
+                    self.items.append(dict(kind="reply", text=" ".join(txt.split()), t=hm, full=txt))
+        self.items = self.items[-400:]
+        return True
+
+
+def cmd_watch(mini: bool = False) -> None:
+    """Finestra sotto la barra. A sinistra la cronologia del lavoro di Claude Code (richieste,
+    comandi, file letti e modificati, risposte); a destra il file modificato, con il personaggio
+    che cammina fino alle righe cambiate. In fondo una casella per scrivere a Claude."""
+    import math
+    import signal
+    import textwrap
+    import threading
+    import gi
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("GtkLayerShell", "0.1")
+    from gi.repository import Gdk, GLib, Gtk, GtkLayerShell
+    import cairo
+
+    PIDF = MINI_PID if mini else WATCH_PID
+    if _watch_running(PIDF):
+        return
+    RUN.mkdir(parents=True, exist_ok=True)
+    PIDF.write_text(str(os.getpid()))
+    WW, WH, LH, PXS = 968, 560, 17, 3          # a destra: a sinistra c'e' posto per i grafici
+    FW = 330                                   # colonna della cronologia
+    CX = FW + 1                                # inizio della colonna del codice
+    GUT = 112                                  # colonna del personaggio e della torta
+    if mini:                                   # striscia lunga e bassa: cronologia + codice
+        WW, WH, FW, CX, GUT = 1200, 260, 380, 381, 8
+    TOP, BOT = 34, 22
+    VIS = (WH - TOP - BOT) // LH
+    IH = 18
+    PIE_H = 92                                 # altezza del riquadro con la torta
+    STAGE = 0                                  # (la cronologia usa tutta l'altezza)
+    SLOT = 66                                  # sotto il personaggio: spazio per il robottino
+    FONT = "JetBrainsMono Nerd Font"
+    rgb = lambda h: tuple(int(h.lstrip("#")[i:i + 2], 16) / 255 for i in (0, 2, 4))  # noqa: E731
+    ICON = {"user": ("›", NEON["mag"]), "bash": ("$", "#d6dae4"), "read": ("◦", GREY), "edit": ("\uf040", ORANGE),
+            "local": ("◆", "#a99cff"), "web": ("⌕", "#a99cff"), "tool": ("·", GREY), "reply": ("✓", YELLOW),
+            "sep": ("—", GREY)}
+
+    act = Activity()
+    st = {"sel": None, "live": True, "lines": [], "file": None, "line": 1, "n": 1, "mt": 0.0,
+          "view": 0.0, "my": 0.0, "flash": 0.0, "tick": 0, "scroll": 0.0, "follow": True,
+          "rects": [], "hover": None, "sent": None, "reply": "",
+          "pie": False, "pie_btn": None}       # grafico consumo: si apre col pulsante nel piede
+    files: dict[str, tuple[float, list[str]]] = {}
+
+    def file_lines(f):
+        try:
+            mt = Path(f).stat().st_mtime
+        except OSError:
+            return ["(file non piu' presente)"]
+        if f not in files or files[f][0] != mt:
+            files[f] = (mt, Path(f).read_text(errors="replace").split("\n"))
+        return files[f][1]
+
+    def show(idx):
+        """Mostra nella colonna del codice la modifica numero idx della cronologia."""
+        it = act.items[idx]
+        lines = file_lines(it["file"])
+        text = "\n".join(lines)
+        line, n = 1, min(len(lines), 30) if it.get("write") else 1
+        if it.get("new") and (i := text.find(it["new"])) >= 0:
+            line, n = text.count("\n", 0, i) + 1, it["new"].count("\n") + 1
+        new_file = it["file"] != st["file"]
+        st.update(sel=idx, lines=lines, file=it["file"], line=line, n=n, flash=1.0, reply="", free=False)
+        if new_file:
+            st["view"], st["my"] = max(0.0, line - VIS / 2 - 8), max(0.0, line - 12)
+
+    def last_edit_idx():
+        for k in range(len(act.items) - 1, -1, -1):
+            if act.items[k]["kind"] == "edit":
+                return k
+        return None
+
+    def refresh():
+        n_user = sum(1 for i in act.items if i["kind"] == "user")
+        changed = act.update()
+        if changed and sum(1 for i in act.items if i["kind"] == "user") > n_user and n_user:
+            st["t_user"] = time.time()
+        if sel_active() or ts["drag"]:            # testo selezionato: non cambiare vista sotto il mouse
+            st["late"] = st.get("late") or changed
+            return
+        changed, st["late"] = changed or st.get("late"), False
+        if changed and st["live"]:
+            k = last_edit_idx()
+            last = act.items[-1] if act.items else None
+            if last and last["kind"] == "reply" and (k is None or k < len(act.items) - 1):
+                st["reply"] = last["full"]          # ha appena risposto: mostra la risposta
+                if k is not None and k != st["sel"]:
+                    show(k)
+                    st["reply"] = last["full"]
+            elif k is not None and k != st["sel"]:
+                show(k)
+        elif st["file"]:
+            st["lines"] = file_lines(st["file"])
+
+    win = Gtk.Window(title="claude-mascot-watch")
+    win.set_default_size(WW, WH)
+    GtkLayerShell.init_for_window(win)
+    GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
+    GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.TOP, True)
+    GtkLayerShell.set_margin(win, GtkLayerShell.Edge.TOP, 4)
+    GtkLayerShell.set_margin(win, GtkLayerShell.Edge.RIGHT, 6)
+    if mini:                                   # da sinistra a destra, tutta la larghezza
+        # come una finestra normale: prenota il suo spazio e le altre finestre si stringono sotto
+        GtkLayerShell.set_layer(win, GtkLayerShell.Layer.TOP)
+        GtkLayerShell.auto_exclusive_zone_enable(win)
+        GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.LEFT, True)
+        GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.RIGHT, True)
+        GtkLayerShell.set_margin(win, GtkLayerShell.Edge.LEFT, 6)
+
+    # al centro; si sposta a destra solo mentre e' aperto il pannello dei grafici (a sinistra)
+    graph_pidf = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / (CFG["side_panel"] + ".pid")
+    dock = {"right": None}
+
+    def _graph_open() -> bool:
+        try:
+            pid = int(graph_pidf.read_text())
+            return bool(CFG["side_panel"]) and CFG["side_panel"].encode() in Path(f"/proc/{pid}/cmdline").read_bytes()
+        except (OSError, ValueError):
+            return False
+
+    def _dock() -> bool:
+        right = _graph_open()
+        if right != dock["right"]:
+            dock["right"] = right
+            if mini:                           # lascia libero lo spazio dei grafici a sinistra
+                GtkLayerShell.set_margin(win, GtkLayerShell.Edge.LEFT, 614 if right else 6)
+            else:
+                GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.RIGHT, right)
+        return True
+
+    _dock()
+    GLib.timeout_add(300, _dock)
+    GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.ON_DEMAND)
+    GtkLayerShell.set_namespace(win, "claude-mascot-watch")
+    area = Gtk.DrawingArea()
+    area.set_size_request(200 if mini else WW, WH)
+    area.add_events((1 << 8) | (1 << 9) | (1 << 21) | (1 << 2))     # clic, rilascio, rotella, movimento
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    box.pack_start(area, True, True, 0)
+    entry = Gtk.Entry()
+    entry.set_placeholder_text("scrivi a Claude Code e premi Invio")
+    entry.set_name("mascot-entry")
+    css = Gtk.CssProvider()
+    css.load_from_data(b"""
+        #mascot-entry { background: #141414; color: #f2efe8; caret-color: #d97757;
+            border: none; border-top: 1px solid #d97757; border-radius: 0;
+            padding: 8px 12px; font-family: "JetBrainsMono Nerd Font"; font-size: 11px; box-shadow: none; }
+        #mascot-entry:disabled { color: #6e7078; }
+        window { background: #0a0a0a; }
+    """)
+    Gtk.StyleContext.add_provider_for_screen(win.get_screen(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    if mini:
+        entry.set_placeholder_text("scrivi a Claude Code e premi Invio  ·  inizia con ! per un comando della shell (es. !ls)")
+        WH -= 34                                # la casella sta dentro i 260 px
+        VIS = (WH - TOP - BOT) // LH
+        area.set_size_request(200, WH)
+    box.pack_start(entry, False, False, 0)
+    win.add(box)
+
+    def on_send(_e):
+        text = entry.get_text().strip()
+        scr = bool(st.get("screen"))
+        if scr:
+            kt0 = st.get("skt")
+            fn = lambda t: send_keys(t, kt0)   # noqa: E731  risposta a un menu del terminale
+        elif not text:
+            return
+        else:
+            fn = send_text
+        entry.set_sensitive(False)
+
+        def done(ok):
+            entry.set_sensitive(True)
+            if ok:
+                entry.set_text("")
+                st["sent"] = (text, time.time())
+            entry.grab_focus()
+            return False
+        threading.Thread(target=lambda: GLib.idle_add(done, fn(text)), daemon=True).start()
+    entry.connect("activate", on_send)
+
+    def open_item(k):
+        """Apre a destra la voce k della cronologia (modifica, risposta o richiesta)."""
+        if act.items[k]["kind"] == "edit":
+            st["live"] = k == last_edit_idx()
+            show(k)
+        elif act.items[k]["kind"] in ("reply", "user"):
+            st["live"], st["file"], st["sel"] = False, None, k
+            st["reply"] = act.items[k].get("full") or act.items[k]["text"]
+            st["view"] = 0.0          # riparti dall'inizio della risposta
+
+    def go_live():
+        st["live"], st["follow"] = True, True
+        k = last_edit_idx()
+        if k is not None:
+            show(k)
+        else:
+            st.update(sel=None, file=None, reply=act.last_reply, view=0.0)
+
+    def scroll_view(d):
+        """Scorre codice o risposta; la vista resta li' finche' non si apre un'altra voce."""
+        st["view"] = max(0.0, st["view"] + d)
+        if st["file"]:
+            st["free"] = True
+            st["view"] = min(st["view"], max(0.0, len(st["lines"]) - VIS + 2.0))
+
+    def step_item(d):
+        """Voce precedente (-1) o successiva (+1) fra quelle che si possono aprire."""
+        k = len(act.items) if st["sel"] is None else st["sel"]
+        k += d
+        while 0 <= k < len(act.items) and act.items[k]["kind"] not in ("edit", "reply", "user"):
+            k += d
+        if not 0 <= k < len(act.items):
+            return
+        open_item(k)
+        h = WH - TOP - BOT - STAGE              # tieni la voce scelta dentro la cronologia
+        st["follow"] = False
+        st["scroll"] = min(max(st["scroll"], (k + 1) * IH - h), k * IH)
+
+    def on_entry_key(_w, ev):
+        """Ctrl+V con un'immagine negli appunti: la salva e scrive il percorso nella casella
+        (Claude Code allega l'immagine quando riceve il percorso)."""
+        arrows = {Gdk.KEY_Up: "up", Gdk.KEY_Down: "down", Gdk.KEY_Left: "left", Gdk.KEY_Right: "right",
+                  Gdk.KEY_Escape: "escape", Gdk.KEY_Tab: "tab"}
+        if st.get("screen") and st.get("skt") and ev.keyval in arrows and not entry.get_text():
+            kt0, k = st["skt"], arrows[ev.keyval]  # menu nel terminale: le frecce vanno li'
+            threading.Thread(target=lambda: send_keys(k, kt0), daemon=True).start()
+            st["screen_t"] = 0
+            return True
+        if mini and not st.get("screen"):      # si naviga senza lasciare la casella
+            key = ev.keyval
+            if key in (Gdk.KEY_Up, Gdk.KEY_Down):
+                step_item(-1 if key == Gdk.KEY_Up else 1)
+                return True
+            if key in (Gdk.KEY_Page_Up, Gdk.KEY_Page_Down):
+                scroll_view(-(VIS - 2) if key == Gdk.KEY_Page_Up else VIS - 2)
+                return True
+            if key == Gdk.KEY_End and not entry.get_text():
+                go_live()
+                return True
+        if not (ev.state & Gdk.ModifierType.CONTROL_MASK) or ev.keyval not in (Gdk.KEY_v, Gdk.KEY_V):
+            return False
+        try:
+            types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True,
+                                   timeout=2).stdout.split()
+        except (OSError, subprocess.SubprocessError):
+            return False
+        mime = next((t for t in types if t == "image/png"), None) or next(
+            (t for t in types if t.startswith("image/")), None)
+        if not mime:
+            return False                       # testo normale: incolla come sempre
+        d = RUN / "immagini"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / f"img-{time.strftime('%H%M%S')}-{int(time.time() * 1000) % 1000:03d}.{mime.split('/')[1].split('+')[0]}"
+        data = subprocess.run(["wl-paste", "-n", "-t", mime], capture_output=True, timeout=5).stdout
+        if not data:
+            return False
+        f.write_bytes(data)
+        pos = entry.get_position()
+        txt = entry.get_text()
+        ins = ("" if pos == 0 or txt[pos - 1:pos] == " " else " ") + str(f) + " "
+        entry.insert_text(ins, pos)
+        entry.set_position(pos + len(ins))
+        return True
+    entry.connect("key-press-event", on_entry_key)
+
+    def font(cr, size, bold=False):
+        cr.select_font_face(FONT, cairo.FONT_SLANT_NORMAL,
+                            cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(size)
+
+    def fit(cr, s, w):
+        if cr.text_extents(s).x_advance <= w:
+            return s
+        while s and cr.text_extents(s + "…").x_advance > w:
+            s = s[:-1]
+        return s + "…"
+
+    sprites = frames()
+
+    def sprite(cr, x, y, px):
+        for (cx, cy), col in px.items():
+            cr.set_source_rgb(*rgb(col))
+            cr.rectangle(x + cx * PXS, y + (cy - 1) * PXS, PXS, PXS)
+            cr.fill()
+
+    def draw_feed(cr):
+        items = act.items
+        font(cr, 11, True)
+        cr.set_source_rgb(*rgb(ORANGE)); cr.move_to(12, 21); cr.show_text("LAVORO FATTO")
+        font(cr, 10)
+        n_ed = sum(1 for i in items if i["kind"] == "edit")
+        n_cmd = sum(1 for i in items if i["kind"] == "bash")
+        info = f"{n_ed} modifiche · {n_cmd} comandi"
+        cr.set_source_rgb(*rgb(GREY)); cr.move_to(FW - 12 - cr.text_extents(info).x_advance, 21); cr.show_text(info)
+        h = WH - TOP - BOT - STAGE
+        total = len(items) * IH
+        maxs = max(0.0, total - h + 6)
+        if st["follow"]:
+            st["scroll"] = maxs
+        st["scroll"] = max(0.0, min(st["scroll"], maxs))
+        cr.save(); cr.rectangle(0, TOP - 4, FW, h + 4); cr.clip()
+        st["rects"] = []
+        first = int(st["scroll"] // IH)
+        for k in range(first, min(len(items), first + h // IH + 2)):
+            it = items[k]
+            y = TOP + k * IH - st["scroll"]
+            st["rects"].append((y, y + IH, k))
+            sel = k == st["sel"]
+            if sel or k == st["hover"] and it["kind"] == "edit":
+                cr.set_source_rgba(*rgb(ORANGE), 0.22 if sel else 0.10)
+                cr.rectangle(4, y, FW - 10, IH); cr.fill()
+            ic, col = ICON.get(it["kind"], ("·", GREY))
+            font(cr, 9); cr.set_source_rgb(*rgb(GREY_D)); cr.move_to(10, y + IH - 5); cr.show_text(it["t"] or "  ")
+            font(cr, 11, it["kind"] == "user"); cr.set_source_rgb(*rgb(col)); cr.move_to(46, y + IH - 5); cr.show_text(ic)
+            tcol = {"user": "#f0a8ff", "edit": "#f2c4b0", "reply": "#d6dae4", "sep": GREY}.get(it["kind"], "#9a9ca4")
+            font(cr, 10.5, it["kind"] == "user"); cr.set_source_rgb(*rgb(tcol))
+            cr.move_to(60, y + IH - 5); cr.show_text(fit(cr, it["text"], FW - 74))
+        cr.restore()
+        if not items:
+            font(cr, 10); cr.set_source_rgb(*rgb(GREY)); cr.move_to(12, TOP + 20)
+            cr.show_text("nessuna sessione di Claude Code trovata")
+        if total > h:                                    # barra di scorrimento
+            cr.set_source_rgba(*rgb(WHITE), 0.18)
+            cr.rectangle(FW - 5, TOP + st["scroll"] / total * h, 3, max(10, h / total * h)); cr.fill()
+        cr.set_source_rgb(*rgb("#2a2a2a")); cr.move_to(FW + 0.5, 6); cr.line_to(FW + 0.5, WH - BOT); cr.stroke()
+
+    # ---- selezione del testo: ogni vista registra le righe disegnate, il mouse sceglie (riga, colonna)
+    ts = {"key": None, "a": None, "b": None, "rows": [], "get": None, "drag": False, "ask": []}
+
+    def sel_active():
+        return ts["a"] is not None and ts["b"] is not None and ts["a"] != ts["b"]
+
+    def sel_clear():
+        ts.update(a=None, b=None, drag=False, ask=[])
+
+    def rows_begin(key, get):
+        """key identifica il contenuto mostrato; get(a, b) restituisce il testo fra due posizioni."""
+        if key != ts["key"]:
+            sel_clear()
+        ts.update(key=key, get=get, rows=[])
+
+    def row_text(cr, idx, x, ytop, h, base, text):
+        """Scrive una riga selezionabile, con lo sfondo sulla parte selezionata."""
+        ts["rows"].append((ytop, idx, x, text))
+        if sel_active():
+            (l0, c0), (l1, c1) = sorted((ts["a"], ts["b"]))
+            if l0 <= idx <= l1:
+                a = c0 if idx == l0 else 0
+                b = c1 if idx == l1 else len(text)
+                xa = x + cr.text_extents(text[:a]).x_advance
+                xb = x + cr.text_extents(text[:b]).x_advance + (4 if idx < l1 else 0)
+                cr.save(); cr.set_source_rgba(*rgb("#5b8cff"), 0.45)
+                cr.rectangle(xa, ytop, max(0, xb - xa), h); cr.fill(); cr.restore()
+        cr.move_to(x, base); cr.show_text(text)
+
+    def rows_end(cr):
+        """Traduce i punti del mouse in posizioni nel testo (qui il font e' quello giusto)."""
+        ask, ts["ask"] = ts["ask"], []
+        if not ts["rows"]:
+            return
+        for which, mx, my in ask:
+            row = ts["rows"][0]
+            for q in ts["rows"]:
+                if q[0] <= my:
+                    row = q
+            _y, idx, x, text = row
+            lo, hi = 0, len(text)
+            while lo < hi:                      # prima colonna oltre il mouse
+                m = (lo + hi) // 2
+                mid = (cr.text_extents(text[:m]).x_advance + cr.text_extents(text[:m + 1]).x_advance) / 2
+                if x + mid < mx:
+                    lo = m + 1
+                else:
+                    hi = m
+            if mx >= WW - 24:                   # bordo destro: anche la parte di riga che non si vede
+                lo = len(text)
+            if which == "word":                 # doppio clic: tutta la parola
+                a = b = min(lo, max(0, len(text) - 1))
+                while a > 0 and not text[a - 1].isspace():
+                    a -= 1
+                while b < len(text) and not text[b].isspace():
+                    b += 1
+                ts["a"], ts["b"] = (idx, a), (idx, b)
+            elif which == "a":
+                ts["a"] = ts["b"] = (idx, lo)
+            else:
+                ts["b"] = (idx, lo)
+
+    def sel_copy():
+        text = ts["get"](*sorted((ts["a"], ts["b"])))
+        if text:
+            _copy(text)
+            st["copied"] = (len(text), time.time())
+
+    def draw_reply(cr, text, x0, y0, w):
+        font(cr, 11, True); cr.set_source_rgb(*rgb(YELLOW)); cr.move_to(x0, y0); cr.show_text("✓ ultima risposta")
+        font(cr, 10.5); cr.set_source_rgb(*rgb("#d6dae4"))
+        # larghezza reale di un carattere (monospace) per non sforare a destra
+        cw = cr.text_extents("M").x_advance or 7.0
+        cols = max(16, int(w / cw))
+        lines, offs, base = [], [], 0             # offs: dove comincia ogni riga nel testo intero
+        text = text.expandtabs(4)
+        for para in text.split("\n"):
+            pos = 0
+            for piece in textwrap.wrap(para, cols, break_long_words=True, break_on_hyphens=False,
+                                       expand_tabs=False, replace_whitespace=False) or [""]:
+                pos = max(pos, para.find(piece, pos))
+                lines.append(piece); offs.append(base + pos)
+                pos += len(piece)
+            base += len(para) + 1
+        # la copia usa il testo originale: niente a capo aggiunti dalla finestra
+        rows_begin(("reply", text, cols), lambda a, b: text[offs[a[0]] + a[1]:offs[b[0]] + b[1]])
+        top = y0 + 22
+        bottom = WH - BOT - 6
+        lh = 16
+        vis = max(1, int((bottom - top) / lh))
+        maxscroll = max(0, len(lines) - vis)
+        st["view"] = max(0.0, min(st["view"], float(maxscroll)))
+        start = int(st["view"])
+        cr.save()
+        cr.rectangle(x0, top - 13, max(10.0, WW - 12 - x0), bottom - top + 15); cr.clip()
+        y = top
+        for k, ln in enumerate(lines[start:], start):
+            if y > bottom:
+                break
+            row_text(cr, k, x0, y - 12, lh, y, ln); y += lh
+        rows_end(cr)
+        cr.restore()
+        # barretta di scorrimento, se il testo non ci sta tutto
+        if maxscroll > 0:
+            track_h = bottom - top
+            bar_h = max(18.0, track_h * vis / len(lines))
+            bar_y = top + (track_h - bar_h) * (start / maxscroll)
+            cr.set_source_rgba(*rgb(ORANGE), 0.5)
+            cr.rectangle(WW - 8, bar_y, 3, bar_h); cr.fill()
+
+    def _slice(lines, a, b):
+        part = list(lines[a[0]:b[0] + 1])
+        if not part:
+            return ""
+        part[-1] = part[-1][:b[1]]
+        part[0] = part[0][a[1]:]
+        return "\n".join(part)
+
+    def code_slice(lines, a, b):
+        """Come _slice, ma le colonne contano i tab come 4 spazi: qui si torna ai tab veri."""
+        def col(ln, c):
+            k = seen = 0
+            while k < len(ln) and seen < c:
+                seen += 4 if ln[k] == "\t" else 1
+                k += 1
+            return k
+        if b[0] >= len(lines):
+            return ""
+        cap = 400 if mini else 120              # una riga presa fino al bordo si copia intera
+        full = len(lines[b[0]].replace("\t", "    "))
+        cb = len(lines[b[0]]) if b[1] >= min(cap, full) else col(lines[b[0]], b[1])
+        return _slice(lines, (a[0], col(lines[a[0]], a[1])), (b[0], cb))
+
+    def draw_screen(cr):
+        font(cr, 11, True); cr.set_source_rgb(*rgb(ORANGE)); cr.move_to(CX + 12, 21)
+        cr.show_text("DOMANDA NEL TERMINALE  ·  ↑ ↓ per scegliere, Invio per confermare  ·  oppure scrivi si / no / numero + Invio  ·  Esc = annulla")
+        lines = [ln for ln in st["screen"]]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        nvis = (WH - TOP - BOT) // LH
+        font(cr, 11); cr.set_source_rgb(*rgb("#d6dae4"))
+        cr.save(); cr.rectangle(CX, TOP - 4, WW - CX - 14, WH - TOP - BOT + 4); cr.clip()
+        shown = [ln[:400 if mini else 120] for ln in lines[-nvis:]]
+        rows_begin(("screen", tuple(shown)), lambda a, b: _slice(shown, a, b))
+        for i, ln in enumerate(shown):
+            row_text(cr, i, CX + 16, TOP + i * LH, LH, TOP + i * LH + LH - 4, ln)
+        rows_end(cr)
+        cr.restore()
+
+    def poll_screen():
+        while True:
+            try:
+                mt = menu_target()
+                st["screen"], st["skt"] = (mt[1], mt[0]) if mt else (None, None)
+            except Exception:
+                st["screen"] = None
+            time.sleep(0.5)
+    threading.Thread(target=poll_screen, daemon=True).start()
+
+    def draw_code(cr):
+        if st.get("screen"):
+            draw_screen(cr)
+            return
+        if st["reply"] and not st["file"]:
+            draw_reply(cr, st["reply"], CX + 16, TOP + 4, WW - CX - 30)
+            return
+        if not st["file"]:
+            font(cr, 11); cr.set_source_rgb(*rgb(GREY)); cr.move_to(CX + 30, WH / 2)
+            cr.show_text("quando Claude modifica un file lo vedi qui")
+            return
+        it = act.items[st["sel"]] if st["sel"] is not None and st["sel"] < len(act.items) else {}
+        font(cr, 11, True)
+        cr.set_source_rgb(*rgb(ORANGE)); cr.move_to(CX + 12, 21); cr.show_text("LIVE" if st["live"] else "STORICO")
+        cr.set_source_rgb(*rgb(WHITE)); cr.move_to(CX + 82, 21)
+        cr.show_text(fit(cr, Activity._short(st["file"]), WW - CX - 260))
+        font(cr, 10)
+        info = f"riga {st['line']}" + (f"  ·  {it.get('t')}" if it.get("t") else "")
+        if not st["live"]:
+            info += "   ·   clic qui: torna live"
+        cr.set_source_rgb(*rgb(GREY)); cr.move_to(WW - 12 - cr.text_extents(info).x_advance, 21); cr.show_text(info)
+        cr.save(); cr.rectangle(CX, TOP - 4, WW - CX - 14, WH - TOP - BOT + 4); cr.clip()
+        font(cr, 11)
+        v0 = st["view"]
+        first = int(v0)
+        gx = CX + GUT
+        code = st["lines"]
+        rows_begin(("code", st["file"]), lambda a, b: code_slice(code, a, b))
+        for i in range(first, min(first + VIS + 2, len(st["lines"]))):
+            y = TOP + (i - v0) * LH
+            ln = i + 1
+            if st["line"] <= ln < st["line"] + st["n"]:
+                cr.set_source_rgba(*rgb(ORANGE), 0.14 + 0.35 * st["flash"])
+                cr.rectangle(gx - 4, y, WW - gx - 14, LH); cr.fill()
+                cr.set_source_rgb(*rgb(ORANGE)); cr.rectangle(gx - 4, y, 2, LH); cr.fill()
+            cr.set_source_rgb(*rgb(GREY_D)); cr.move_to(gx + 2, y + LH - 4); cr.show_text(f"{ln:>5}")
+            cr.set_source_rgb(*rgb("#d6dae4"))
+            row_text(cr, i, gx + 52, y, LH, y + LH - 4,
+                     st["lines"][i].replace("\t", "    ")[:400 if mini else 120])
+        rows_end(cr)
+        cr.restore()
+        if mini:                                        # niente personaggi
+            draw_map(cr, v0)
+            return
+        moving = abs(st["my"] - (st["line"] - 1)) > 0.08
+        k = st["tick"]
+        if moving:
+            px: dict = {}                       # va verso la riga modificata a saltelli
+            _mascot(px, eyes="right", **HOP[(k // 3) % len(HOP)])
+        else:                                   # fermo: la stessa animazione che si vede nella barra
+            fr = sprites.get(st.get("state")) or sprites["idle"]
+            px = fr[(k // 8) % len(fr)]
+        y = TOP + (st["my"] - v0) * LH + LH / 2 - 15
+        y = max(TOP - 4, min(WH - BOT - PIE_H - 2 * SLOT - 46, y))
+        sprite(cr, CX + (GUT - W * PXS) // 2, y, px)
+        st["gy"] = y + 46                       # il gruppo (il robottino) lo segue subito sotto
+        draw_map(cr, v0)
+
+    def draw_map(cr, v0):
+        n = max(len(st["lines"]), 1)                    # mappa: tutte le modifiche a questo file
+        cr.set_source_rgb(*rgb("#1c1c1c")); cr.rectangle(WW - 10, TOP, 6, WH - TOP - BOT); cr.fill()
+        text = "\n".join(st["lines"])
+        for e in act.items:
+            if e["kind"] == "edit" and e["file"] == st["file"] and e.get("new"):
+                i = text.find(e["new"])
+                if i >= 0:
+                    m = text.count("\n", 0, i) + 1
+                    cr.set_source_rgba(*rgb(ORANGE), 0.9 if m == st["line"] else 0.4)
+                    cr.rectangle(WW - 10, TOP + (m - 1) / n * (WH - TOP - BOT), 6, 3); cr.fill()
+        cr.set_source_rgba(*rgb(WHITE), 0.25)
+        cr.rectangle(WW - 10, TOP + v0 / n * (WH - TOP - BOT), 6, max(4, VIS / n * (WH - TOP - BOT))); cr.fill()
+
+    try:                                       # il robottino del modello locale (llm-mascot)
+        from importlib.machinery import SourceFileLoader
+        llm = SourceFileLoader("llm_mascot", str(Path.home() / ".local/bin/llm-mascot")).load_module()
+        llm_frames = llm.frames()
+    except Exception:
+        llm, llm_frames = None, {}
+    bot = {"state": "off", "name": "modello locale", "wake": 0.0}
+
+    def poll_llm():
+        while llm is not None:
+            try:
+                new, nm = llm.server_state(CFG["robot_port"])
+            except Exception:
+                new, nm = "off", None
+            if new == "work" and bot["state"] in ("sleep", "load", "off"):
+                bot["wake"] = time.time() + 1.0
+            bot["state"], bot["name"] = new, nm or bot["name"]
+            time.sleep(1.0)
+    threading.Thread(target=poll_llm, daemon=True).start()
+
+    def grid(cr, px, x, y, s=3):
+        for (cx, cy), col in px.items():
+            cr.set_source_rgb(*rgb(col))
+            cr.rectangle(x + cx * s, y + cy * s, s, s)
+            cr.fill()
+
+    def draw_stage(cr):
+        """Sotto il germoglio: il robottino del modello locale, se c'e' llm-mascot."""
+        if not st["file"]:
+            return
+        x0 = CX + 4
+        yb = st.get("gy", TOP + 34) + 4           # subito sotto il germoglio
+        k = st["tick"] // 8                    # ~4 fotogrammi al secondo
+        now = time.time()
+        # robottino
+        show = "wake" if now < bot["wake"] else bot["state"]
+        fr = llm_frames.get(show) or llm_frames.get("off") or [{}]
+        grid(cr, fr[k % len(fr)], x0 + 8, yb - 4)
+        tips = {"off": "spento", "load": "si carica", "sleep": "dorme", "wake": "sveglio!", "work": "lavora"}
+
+    def fmt_tok(n):
+        return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
+
+    def draw_pie(cr):
+        """Finestrella sopra il pulsante CONSUMO: token della sessione divisi per tipo."""
+        btn = st.get("pie_btn")
+        if not st["pie"] or not btn:
+            return
+        tok = act.tok
+        tot = sum(tok.values())
+        PW, PH = 230, 104
+        x0 = max(6, min(btn[0], WW - PW - 6))
+        y0 = WH - BOT - PH - 4
+        cr.set_source_rgb(*rgb("#0a0a0a")); cr.rectangle(x0, y0, PW, PH); cr.fill()
+        cr.set_source_rgba(*rgb(ORANGE), 0.7); cr.set_line_width(1)
+        cr.rectangle(x0 + 0.5, y0 + 0.5, PW - 1, PH - 1); cr.stroke()
+        font(cr, 9, True); cr.set_source_rgb(*rgb(ORANGE)); cr.move_to(x0 + 10, y0 + 16); cr.show_text("CONSUMO SESSIONE")
+        cx, cy, r = x0 + 48, y0 + 62, 32
+        parts = [("cache", "#8a8d96"), ("write", ORANGE_D), ("input", ORANGE), ("output", YELLOW)]
+        font(cr, 9)
+        for i, (k, col) in enumerate(parts):       # legenda a destra della ciambella
+            ly = y0 + 40 + i * 15
+            cr.set_source_rgb(*rgb(col)); cr.rectangle(x0 + 96, ly - 7, 7, 7); cr.fill()
+            cr.set_source_rgb(*rgb(GREY)); cr.move_to(x0 + 109, ly); cr.show_text(k)
+            t = fmt_tok(tok.get(k, 0))
+            cr.set_source_rgb(*rgb(WHITE)); cr.move_to(x0 + PW - 10 - cr.text_extents(t).x_advance, ly); cr.show_text(t)
+        if tot:
+            a = -math.pi / 2
+            for k, col in parts:
+                da = 2 * math.pi * tok[k] / tot
+                if da <= 0:
+                    continue
+                cr.set_source_rgb(*rgb(col)); cr.move_to(cx, cy); cr.arc(cx, cy, r, a, a + da)
+                cr.close_path(); cr.fill(); a += da
+        else:
+            cr.set_source_rgb(*rgb(GREY_D)); cr.arc(cx, cy, r, 0, 2 * math.pi); cr.fill()
+        cr.set_source_rgb(*rgb("#0a0a0a")); cr.arc(cx, cy, r * 0.55, 0, 2 * math.pi); cr.fill()   # ciambella
+        font(cr, 9, True); cr.set_source_rgb(*rgb(WHITE))
+        t = fmt_tok(tot); cr.move_to(cx - cr.text_extents(t).x_advance / 2, cy + 3); cr.show_text(t)
+
+    def footer(cr):
+        state, _ = current_state()
+        st["state"] = state
+        msg = {"thinking": "sta lavorando...", "done": "ha finito", "attention": "chiede un permesso",
+               "idle": "in attesa", "off": "nessuna sessione aperta"}.get(state, state)
+        sent = st.get("sent")
+        if sent and time.time() - sent[1] < 8:
+            msg = "mandato: " + sent[0][:60]
+        cp = st.get("copied")
+        if cp and time.time() - cp[1] < 3:
+            msg = f"· copiati {cp[0]} caratteri"
+        col = {"thinking": ORANGE, "attention": RED, "done": YELLOW}.get(state, GREY)
+        font(cr, 9)
+        cr.set_source_rgb(*rgb(col)); cr.rectangle(12, WH - 13, 6, 6); cr.fill()
+        cr.set_source_rgb(*rgb(GREY)); cr.move_to(24, WH - 7); cr.show_text("Claude Code " + msg)
+        if not mini:                                # pulsante che apre/chiude il grafico del consumo
+            bx = 24 + cr.text_extents("Claude Code " + msg).x_advance + 18
+            label = ("▾ " if st["pie"] else "▸ ") + "CONSUMO " + fmt_tok(sum(act.tok.values()))
+            bw = cr.text_extents(label).x_advance + 12
+            st["pie_btn"] = (bx, WH - 19, bw, 16)
+            cr.set_source_rgba(*rgb(ORANGE), 0.25 if st["pie"] else 0.10)
+            cr.rectangle(bx, WH - 19, bw, 16); cr.fill()
+            cr.set_source_rgb(*rgb(ORANGE)); cr.move_to(bx + 6, WH - 7); cr.show_text(label)
+        t = ("clic o ↑ ↓: sfoglia  ·  rotella o Pag↑ Pag↓: scorri  ·  trascina e Ctrl+C: copia  ·  Fine: live  ·  Esc: chiudi" if mini else
+             "clic: apri  ·  rotella: scorri  ·  trascina e Ctrl+C: copia  ·  Esc: chiudi")
+        cr.move_to(WW - 16 - cr.text_extents(t).x_advance, WH - 7); cr.show_text(t)
+
+    def draw(_w, cr):
+        nonlocal WW, FW, CX
+        if mini:
+            WW = _w.get_allocated_width()
+            FW = 380 if WW >= 1100 else 270     # piu' stretta quando ci sono i grafici aperti
+            CX = FW + 1
+        cr.set_source_rgb(*rgb("#0a0a0a")); cr.paint()
+        cr.set_source_rgb(*rgb("#2a2a2a")); cr.set_line_width(1)
+        cr.move_to(0, TOP - 6.5); cr.line_to(WW, TOP - 6.5); cr.stroke()
+        draw_feed(cr)
+        draw_code(cr)
+        if not mini:
+            draw_stage(cr)
+            draw_pie(cr)
+        footer(cr)
+        cr.set_source_rgba(*rgb(ORANGE), 0.7)
+        cr.rectangle(0.5, 0.5, WW - 1, WH - 1); cr.stroke()
+        return False
+
+    def item_at(x, y):
+        if x >= FW:
+            return None
+        for y0, y1, k in st["rects"]:
+            if y0 <= y < y1 and TOP - 4 <= y < WH - BOT - STAGE:
+                return k
+        return None
+
+    def on_click(_w, ev):
+        b = st.get("pie_btn")
+        if b and b[0] <= ev.x < b[0] + b[2] and b[1] <= ev.y < b[1] + b[3]:
+            st["pie"] = not st["pie"]
+            return True
+        if st["pie"]:                               # clic altrove: chiude il grafico
+            st["pie"] = False
+            return True
+        if ev.button == 1 and CX <= ev.x < WW - 10 and TOP - 4 <= ev.y < WH - BOT:
+            if ev.type == Gdk.EventType.BUTTON_PRESS:
+                sel_clear()
+                ts["drag"], ts["ask"] = True, [("a", ev.x, ev.y)]
+                ts["xy"] = ts["from"] = (ev.x, ev.y)
+            elif ev.type == Gdk.EventType.DOUBLE_BUTTON_PRESS:
+                ts["drag"], ts["ask"] = False, [("word", ev.x, ev.y)]
+                st["free"] = True
+            return True
+        k = item_at(ev.x, ev.y)
+        if k is not None:
+            open_item(k)
+        elif ev.x > WW - 300 and ev.y < TOP and not st["live"]:
+            go_live()
+        return True
+
+    def on_scroll(_w, ev):
+        if ev.x < FW:
+            d = {0: -1, 1: 1}.get(int(ev.direction), 0)
+            if int(ev.direction) == 4:            # scorrimento fluido (touchpad)
+                ok, _dx, dy = ev.get_scroll_deltas()
+                d = dy if ok else 0
+            st["scroll"] += d * IH * 2
+            h = WH - TOP - BOT - STAGE
+            st["follow"] = st["scroll"] >= len(act.items) * IH - h - IH
+        else:
+            scroll_view(3 if int(ev.direction) == 1 else -3)
+        return True
+
+    def on_motion(_w, ev):
+        st["hover"] = item_at(ev.x, ev.y)
+        if ts["drag"]:
+            ts["xy"] = (ev.x, ev.y)
+            if abs(ev.x - ts["from"][0]) + abs(ev.y - ts["from"][1]) > 3:
+                st["free"] = True                 # il codice smette di scorrere da solo
+                ts["ask"].append(("b", ev.x, ev.y))
+        return False
+
+    def on_release(_w, ev):
+        if ev.button == 1:
+            ts["drag"] = False
+        return False
+
+    def on_win_key(_w, ev):
+        ctrl = ev.state & Gdk.ModifierType.CONTROL_MASK
+        if ctrl and ev.keyval in (Gdk.KEY_c, Gdk.KEY_C) and sel_active() and not entry.get_selection_bounds():
+            sel_copy()
+            return True
+        if ev.keyval == Gdk.KEY_Escape and not st.get("screen"):
+            if sel_active():                      # il primo Esc toglie la selezione
+                sel_clear()
+            else:
+                Gtk.main_quit()
+            return True
+        return False
+
+    def tick():
+        st["tick"] += 1
+        if ts["drag"] and st["tick"] % 2 == 0:    # trascinando oltre il bordo il testo scorre
+            x, y = ts["xy"]
+            if not TOP - 4 <= y < WH - BOT:
+                scroll_view(-1 if y < TOP else 1)
+                ts["ask"].append(("b", x, y))
+        if st["tick"] % 15 == 0:
+            refresh()
+        if st["file"]:
+            d = (st["line"] - 1) - st["my"]
+            st["my"] += math.copysign(min(abs(d), max(0.6, abs(d) * 0.05)), d)
+            tgt_v = max(0.0, min(st["line"] - 1 - VIS / 2 + st["n"] / 2, len(st["lines"]) - VIS + 2))
+            if not st.get("free"):             # se hai scorso a mano, la vista resta dov'e'
+                st["view"] += (tgt_v - st["view"]) * 0.12
+            st["flash"] = max(0.0, st["flash"] - 0.015)
+        area.queue_draw()
+        return True
+
+    refresh()
+    if st["sel"] is None and act.last_reply:
+        st["reply"] = act.last_reply
+    st["my"] = max(0.0, st["line"] - 12.0)
+    area.connect("draw", draw)
+    area.connect("button-press-event", on_click)
+    area.connect("scroll-event", on_scroll)
+    area.connect("motion-notify-event", on_motion)
+    area.connect("button-release-event", on_release)
+    win.connect("key-press-event", on_win_key)
+    win.connect("destroy", Gtk.main_quit)
+    GLib.timeout_add(33, tick)
+    try:
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda *_: (Gtk.main_quit(), False)[1])
+    except (ImportError, ValueError):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda *_: (Gtk.main_quit(), False)[1])
+    win.show_all()
+    if mini:
+        entry.grab_focus()
+    try:
+        Gtk.main()
+    finally:
+        if PIDF.exists() and PIDF.read_text() == str(os.getpid()):
+            PIDF.unlink()
+
+
+# ================================================================== occhio nella barra
+def main(argv: list[str]) -> None:
+    cmd = argv[1] if len(argv) > 1 else "help"
+    if cmd == "bar":
+        cmd_bar()
+    elif cmd == "hook" and len(argv) > 2:
+        try:
+            cmd_hook(argv[2])
+        except Exception:      # un hook non deve mai disturbare Claude Code
+            pass
+    elif cmd == "shot":
+        cmd_shot()
+    elif cmd == "paste":
+        cmd_paste("--tutto" in argv)
+    elif cmd == "focus":
+        cmd_focus()
+    elif cmd == "click":
+        cmd_click()
+    elif cmd == "mini":
+        cmd_mini()
+    elif cmd == "watch":
+        cmd_watch(mini="--mini" in argv)
+    elif cmd == "send" and len(argv) > 2:
+        send_text(" ".join(argv[2:]))
+    elif cmd in ("tab", "tab10"):
+        cmd_tab()
+    elif cmd == "launch":
+        cmd_launch()
+    elif cmd == "gen":
+        cmd_gen()
+    elif cmd == "set" and len(argv) > 2:
+        cmd_set(argv[2])
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

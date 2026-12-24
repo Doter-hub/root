@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Robottino in pixel art per un modello locale (llama-server) nella Waybar.
+
+  llm-mascot gen               rigenera gli sprite e il CSS
+  llm-mascot bar [--port N]    modulo custom (continuo, JSON) per il server sulla porta N (default 8080)
+  llm-mascot set STATO         prova a mano: off | load | sleep | wake | work | auto
+
+Stati: off = server spento (grigio), load = si sta caricando, sleep = carico ma fermo (dorme, zZ),
+wake = appena svegliato (salto), work = sta generando (occhi aperti, antenna accesa, bit che volano).
+Per un secondo modello: un altro modulo "custom/llm-2" con exec "llm-mascot bar --port 8081".
+"""
+import json
+import os
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+SHARE = Path.home() / ".local/share/llm-mascot"
+CSS = Path.home() / ".config/waybar/llm-mascot.css"
+MANUAL = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "llm-mascot.manual"
+FPS = 4
+W, H, PX = 24, 11, 2
+
+BODY, SHADE, FACE = "#a99cff", "#7b6fd6", "#1a1630"
+EYE, EYE_DIM, ANT_ON, ANT_OFF = "#6ff0ff", "#4f5a8a", "#6ff0ff", "#4a4b52"
+GREY, GREY_D, GREY_F, WHITE, ORANGE = "#6e7078", "#4a4b52", "#26262b", "#f2efe8", "#ffb454"
+
+ROBOT = [                    # 12x10: A antenna, s stelo, X corpo, F schermo del viso, L piedi
+    ".....AA.....",
+    ".....ss.....",
+    ".XXXXXXXXXX.",
+    "XXXXXXXXXXXX",
+    "XXFFFFFFFFXX",
+    "XXFFFFFFFFXX",
+    "XXFFFFFFFFXX",
+    "XXXXXXXXXXXX",
+    ".XXXXXXXXXX.",
+    "..LL....LL..",
+]
+ZED = ["zzzz", "...z", "..z.", ".z..", "zzzz"]   # la "z" del sonno (4x5)
+
+
+def robot(px, dy=0, eyes="open", ant=False, grey=False, look=0, feet="down"):
+    """Disegna il robot nel dizionario px[(x, y)] = colore. look: -1 sinistra, +1 destra."""
+    body, shade, face = (GREY, GREY_D, GREY_F) if grey else (BODY, SHADE, FACE)
+    x0, y0 = 1, 1 + dy
+    for r, row in enumerate(ROBOT):
+        for c, ch in enumerate(row):
+            if ch == ".":
+                continue
+            if ch == "L" and feet == "up":
+                continue
+            col = {"A": (ANT_ON if ant else ANT_OFF), "s": shade, "X": body, "F": face, "L": shade}[ch]
+            if ch == "X" and r >= 7:
+                col = shade
+            y = y0 + r
+            if 0 <= y < H:
+                px[(x0 + c, y)] = col
+    ex = [4 + look, 7 + look]
+    if eyes == "open":                       # due occhi alti 2 pixel
+        for x in ex:
+            px[(x0 + x, y0 + 4)] = EYE
+            px[(x0 + x, y0 + 5)] = EYE
+    elif eyes == "half":
+        for x in ex:
+            px[(x0 + x, y0 + 5)] = EYE
+    elif eyes == "wide":                     # appena svegliato: occhi spalancati
+        for x in ex:
+            for d in (0, 1):
+                px[(x0 + x + d - (1 if x == ex[0] else 0), y0 + 4)] = EYE
+                px[(x0 + x + d - (1 if x == ex[0] else 0), y0 + 5)] = EYE
+    else:                                    # chiusi: una lineetta
+        for x in ex:
+            px[(x0 + x - 1, y0 + 6)] = GREY if grey else EYE_DIM
+            px[(x0 + x, y0 + 6)] = GREY if grey else EYE_DIM
+
+
+def zed(px, dy, color=WHITE):
+    for r, row in enumerate(ZED):
+        for c, ch in enumerate(row):
+            y = dy + r
+            if ch == "z" and 0 <= y < H:
+                px[(15 + c, y)] = color
+
+
+def frames() -> dict:
+    out = {}
+    # dorme: occhi chiusi, respira (si abbassa di un pixel), la z sale
+    out["sleep"] = []
+    for i in range(6):
+        px = {}
+        robot(px, dy=1 if i % 3 == 2 else 0, eyes="closed")
+        zed(px, 5 - (i % 6) + 0, WHITE if i % 6 < 5 else GREY)
+        out["sleep"].append(px)
+    # spento: grigio, niente z
+    out["off"] = []
+    for i in range(2):
+        px = {}
+        robot(px, dy=1, eyes="closed", grey=True)
+        out["off"].append(px)
+    # si carica: occhi socchiusi, antenna che lampeggia, puntini
+    out["load"] = []
+    for i in range(4):
+        px = {}
+        robot(px, eyes="half", ant=i % 2 == 0)
+        for k in range(i % 4):
+            px[(16 + 2 * k, 9)] = ORANGE
+        out["load"].append(px)
+    # appena svegliato: occhi spalancati e salto
+    out["wake"] = []
+    for i, (dy, feet) in enumerate([(-1, "up"), (0, "down"), (-1, "up"), (0, "down")]):
+        px = {}
+        robot(px, dy=dy, eyes="wide", ant=True, feet=feet)
+        px[(16, 0)] = EYE                       # "!" di sorpresa
+        px[(16, 2)] = px[(16, 1)] = EYE
+        px[(16, 4)] = EYE
+        out["wake"].append(px)
+    # lavora: antenna accesa, occhi che leggono a destra e sinistra, bit che volano
+    out["work"] = []
+    bits = [(15, 2), (17, 5), (19, 1), (21, 4), (16, 7), (20, 8), (22, 2)]
+    for i in range(8):
+        px = {}
+        robot(px, dy=-(i % 2), eyes="open", ant=i % 4 < 2, look=(-1, 0, 1, 0)[i % 4],
+              feet="up" if i % 4 == 1 else "down")
+        for k, (bx, by) in enumerate(bits):
+            if (k + i) % 3 == 0:
+                px[(bx, (by - i) % 10)] = EYE if k % 2 else WHITE
+        out["work"].append(px)
+    return out
+
+
+def svg(px) -> str:
+    rects = "".join(f'<rect x="{x}" y="{y}" width="1" height="1" fill="{c}"/>' for (x, y), c in sorted(px.items()))
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W * PX}" height="{H * PX}" '
+            f'viewBox="0 0 {W} {H}" shape-rendering="crispEdges">{rects}</svg>\n')
+
+
+def cmd_gen():
+    SHARE.mkdir(parents=True, exist_ok=True)
+    css = ["/* generato da llm-mascot gen: non modificare a mano */",
+           '#custom-llm, #custom-llm-2, #custom-llm-3 { min-width: %dpx; padding: 0 4px; background-repeat: no-repeat;' % (W * PX),
+           "  background-position: center; background-size: %dpx %dpx; }" % (W * PX, H * PX)]
+    for st, fr in frames().items():
+        for i, px in enumerate(fr):
+            f = SHARE / f"{st}-{i}.svg"
+            f.write_text(svg(px))
+            css.append(f'#custom-llm.{st}-{i}, #custom-llm-2.{st}-{i}, #custom-llm-3.{st}-{i} '
+                       f'{{ background-image: url("file://{f}"); }}')
+    CSS.write_text("\n".join(css) + "\n")
+    print(f"sprite in {SHARE}, css in {CSS}")
+
+
+# ------------------------------------------------------------------ stato del server
+def find_server(port: int):
+    """(pid, nome del modello) del llama-server in ascolto sulla porta, o None."""
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            argv = (p / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if not argv or not argv[0].endswith(b"llama-server"):
+            continue
+        a = [x.decode(errors="replace") for x in argv]
+        prt = int(a[a.index("--port") + 1]) if "--port" in a else 8080
+        if prt != port:
+            continue
+        name = a[a.index("--alias") + 1] if "--alias" in a else \
+            (Path(a[a.index("-m") + 1]).stem if "-m" in a else "llama")
+        return int(p.name), name
+    return None
+
+
+def get(url, timeout=0.6):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return r.status, r.read()
+    except Exception as e:  # noqa: BLE001  (503 durante il caricamento, server spento...)
+        return getattr(e, "code", 0), b""
+
+
+def server_state(port: int):
+    srv = find_server(port)
+    if srv is None:
+        return "off", None
+    code, _ = get(f"http://127.0.0.1:{port}/health")
+    if code != 200:
+        return "load", srv[1]
+    code, body = get(f"http://127.0.0.1:{port}/slots")
+    try:
+        busy = any(s.get("is_processing") for s in json.loads(body or b"[]"))
+    except ValueError:
+        busy = False
+    return ("work" if busy else "sleep"), srv[1]
+
+
+TIPS = {"off": "spento", "load": "si sta caricando...", "sleep": "dorme (pronto)",
+        "wake": "si sveglia!", "work": "sta lavorando..."}
+
+
+def cmd_bar(port: int):
+    n = {k: len(v) for k, v in frames().items()}
+    i, last, prev, wake_until, name = 0, None, None, 0.0, None
+    t_poll, state = 0.0, "off"
+    since = time.time()
+    while True:
+        now = time.time()
+        if now - t_poll >= 0.75:
+            t_poll = now
+            manual = MANUAL.read_text().strip() if MANUAL.exists() else ""
+            new, nm = (manual, "prova") if manual in n else server_state(port)
+            name = nm or name
+            if new == "work" and prev in ("sleep", "load", "off") and manual != "work":
+                wake_until = now + 1.0              # si sveglia con un salto prima di lavorare
+            if new != prev:
+                since = now
+            prev = new
+            state = new
+        show = "wake" if now < wake_until else state
+        k = i % n[show]
+        tip = f"{name or 'modello locale'} (porta {port}): {TIPS[show]}"
+        if show != "off":
+            tip += time.strftime(" da %H:%M", time.localtime(since))
+        line = json.dumps({"text": " ", "class": f"{show}-{k}", "tooltip": tip})
+        if line != last:
+            try:
+                print(line, flush=True)
+            except BrokenPipeError:
+                return
+            last = line
+        i += 1
+        time.sleep(1 / FPS)
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "help"
+    if cmd == "gen":
+        cmd_gen()
+    elif cmd == "bar":
+        port = int(argv[argv.index("--port") + 1]) if "--port" in argv else 8080
+        cmd_bar(port)
+    elif cmd == "set" and len(argv) > 2:
+        if argv[2] == "auto":
+            MANUAL.unlink(missing_ok=True)
+        else:
+            MANUAL.write_text(argv[2])
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv)
