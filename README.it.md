@@ -6,7 +6,7 @@
 
 ![Le animazioni del germoglio: al lavoro, finito, ha bisogno di te, in attesa, nessuna sessione](docs/states.gif)
 
-Root è un germoglio, quindi ha le radici. È anche un utente Linux, quindi ti aspetta accanto al prompt `#`. Saltella mentre Claude lavora, sboccia quando ha finito, salta con un punto esclamativo rosso quando serve un permesso e appassisce quando non ci sono sessioni aperte.
+Root è un germoglio, quindi ha le radici. È anche un utente Linux, quindi ti aspetta accanto al prompt `#`. Saltella mentre Claude lavora, si mette gli occhiali da sole e balla quando ha finito, salta con un punto esclamativo rosso quando serve un permesso e appassisce quando non ci sono sessioni aperte.
 
 - **Super+H**: pannello grande, con la cronologia a sinistra e il codice in diretta a destra.
 - **Super+J**: striscia lunga e bassa sotto la barra, che lascia visibili le altre finestre.

@@ -15,7 +15,7 @@
   claude-mascot gen             rigenera gli sprite SVG e il CSS per la Waybar
   claude-mascot set STATO       prova manuale: idle | thinking | done | attention | off
 
-Stati: thinking (sta lavorando: saltella), done (ha finito: sboccia un fiore), attention (chiede un
+Stati: thinking (sta lavorando: saltella), done (ha finito: occhiali da sole e coriandoli), attention (chiede un
 permesso: punto esclamativo rosso), idle (sessione aperta, in attesa), off (nessuna sessione: appassito).
 """
 from __future__ import annotations
@@ -69,7 +69,7 @@ WHITE = "#f2efe8"
 
 GREEN, GREEN_D, GREEN_L = "#5fcf6f", "#3a9a50", "#b4f5ac"
 LEAF, LEAF_D = "#9be84f", "#5aa836"
-CHEEK, PETAL, PETAL_L = "#ff9db0", "#ff8ac4", "#ffd0e8"
+CONFETTI = (YELLOW, "#ff8ac4", "#6fd3ff", WHITE)
 
 # Root: un germoglio con le radici. Tre pose per schiacciarsi e allungarsi nei salti
 BODY = {
@@ -103,9 +103,10 @@ LEAVES = {
 }
 
 
-def _mascot(px: dict, dy=0, eyes="center", blink=False, pose="normal", leaf="open", happy=False, roots="a",
+def _mascot(px: dict, dy=0, eyes="center", blink=False, pose="normal", leaf="open", glasses=None, roots="a",
             color=GREEN, shade=GREEN_D, awake=True):
-    """Disegna il germoglio nel dizionario px[(x, y)] = colore. leaf="flower": gli sboccia un fiore."""
+    """Disegna Root nel dizionario px[(x, y)] = colore. glasses: a che altezza sono gli
+    occhiali da sole (0 = sul naso, -3 = stanno scendendo dall'alto)."""
     body = BODY[pose]
     top = H - 1 - len(body) + dy                # le radici poggiano a terra, tranne nei salti
     for i, x in enumerate(ROOTS[roots]):
@@ -117,19 +118,9 @@ def _mascot(px: dict, dy=0, eyes="center", blink=False, pose="normal", leaf="ope
         for c, ch in enumerate(row):
             if ch != ".":
                 px[(c, top + r)] = shade if ch == "S" else color
-    if leaf in ("bud", "flower"):
-        px[(7, top - 1)] = LEAF_D
-        if leaf == "bud":
-            pts = {(7, top - 2): PETAL, (6, top - 2): PETAL, (7, top - 3): PETAL_L}
-        else:
-            pts = {(x, top + y): PETAL for x, y in ((6, -4), (8, -4), (5, -3), (9, -3), (6, -2), (8, -2))}
-            pts |= {(7, top - 4): PETAL_L, (6, top - 3): PETAL_L, (8, top - 3): PETAL_L,
-                    (7, top - 2): PETAL_L, (7, top - 3): YELLOW}
-        px.update(pts)
-    else:
-        for kind, col in (("L", LEAF if awake else GREY), ("D", LEAF_D if awake else GREY_D)):
-            for x, y in LEAVES[leaf][kind]:
-                px[(7 + x, top + y)] = col
+    for kind, col in (("L", LEAF if awake else GREY), ("D", LEAF_D if awake else GREY_D)):
+        for x, y in LEAVES[leaf][kind]:
+            px[(7 + x, top + y)] = col
     if awake:
         px[(4, top + 1)] = GREEN_L              # riflesso
         px[(3, top + 1 + (pose != "squash"))] = GREEN_L
@@ -137,19 +128,20 @@ def _mascot(px: dict, dy=0, eyes="center", blink=False, pose="normal", leaf="ope
     shift = {"center": 0, "left": -1, "right": 1, "up": 0}[eyes]
     if eyes == "up":
         ey -= 1
-    for x in ((3, 10) if happy else (4 + shift, 9 + shift)):
-        if happy:                               # occhi che ridono: ^ ^
-            for q in ((x - 1, ey + 1), (x, ey), (x + 1, ey + 1)):
-                px[q] = EYE
-        elif blink:
+    for x in (4 + shift, 9 + shift):
+        if blink:
             px[(x, ey + 1)] = EYE
         else:
             px[(x, ey)] = px[(x, ey + 1)] = EYE
-    if awake and not happy:
+    if awake:
         px[(6 + shift, ey + 2)] = px[(7 + shift, ey + 2)] = shade     # bocca
-    if happy:
-        px[(6, ey + 2)] = px[(7, ey + 2)] = EYE
-        px[(2, ey + 2)] = px[(11, ey + 2)] = CHEEK
+    if glasses is not None:
+        gy = ey + glasses
+        for x in range(2, 12):
+            px[(x, gy)] = EYE
+        for x in (3, 4, 5, 8, 9, 10):
+            px[(x, gy + 1)] = EYE
+        px[(3, gy)] = px[(8, gy)] = WHITE       # riflesso sulle lenti
     for q in [q for q in px if not (0 <= q[0] < W and 0 <= q[1] < H)]:
         del px[q]
 
@@ -163,10 +155,13 @@ def _prompt(px: dict, cursor: bool):
         px[(22, 8)] = px[(23, 8)] = GREEN_L
 
 
-def _check(px: dict, n: int, color=YELLOW):
-    """Segno di spunta a destra, disegnato fino al punto n."""
-    for x, y in ((16, 6), (17, 7), (18, 8), (19, 7), (20, 6), (21, 5), (22, 4))[:n]:
-        px[(x, y)] = px[(x, y - 1)] = color
+def _confetti(px: dict, t: int):
+    """Coriandoli che cadono a destra e attorno a Root; t e' il fotogramma."""
+    for n, (x, start) in enumerate(((16, 0), (18, 6), (20, 3), (22, 8), (17, 9), (21, 11), (0, 4), (13, 10))):
+        y = (t + start) % 12
+        q = (x + (y // 2) % 2, y)
+        if y < H and q not in px:
+            px[q] = CONFETTI[n % len(CONFETTI)]
 
 
 def _svg(px: dict) -> str:
@@ -200,18 +195,17 @@ def frames() -> dict[str, list[dict]]:
         _mascot(px, **kw)
         _prompt(px, i // 2 % 2 == 0)
         out["idle"].append(px)
-    for i in range(16):                         # ha finito: sboccia il fiore, poi festeggia
+    dance = [dict(leaf="left", roots="a"), dict(pose="squash", leaf="left", roots="a"),
+             dict(leaf="right", roots="b"), dict(pose="squash", leaf="right", roots="b")]
+    for i in range(24):                         # ha finito: occhiali da sole, poi balla tra i coriandoli
         px = {}
-        if i < 2:
-            _mascot(px, leaf="bud", pose="squash", happy=True)
+        if i < 4:
+            _mascot(px, eyes="up" if i < 3 else "center", leaf="up", glasses=(-4, -3, -1, 0)[i])
+        elif i in (12, 13, 22, 23):             # ogni tanto un salto
+            _mascot(px, glasses=0, **HOP[i % 2])
         else:
-            hop = i in (6, 12)
-            _mascot(px, leaf="flower", happy=True, pose="squash" if i in (5, 7, 11, 13) else "normal")
-            if hop:
-                px[(1, 3)] = px[(12, 2)] = PETAL_L
-        _check(px, 2 + 2 * i if i < 3 else 7)
-        for q in (((15, 2), (23, 8)), ((19, 1), (22, 9)), (), ())[i // 2 % 4]:
-            px[q] = YELLOW_L                    # scintille
+            _mascot(px, glasses=0, **dance[i % 4])
+        _confetti(px, i)
         out["done"].append(px)
     for i in range(4):                          # ha bisogno di te: salta e lampeggia un "!"
         px = {}
