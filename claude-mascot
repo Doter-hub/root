@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""claude-mascot - Root, un germoglio in pixel art nella Waybar che mostra cosa fa Claude Code.
+"""claude-mascot - Root, un germoglio (o una cipolla) in pixel art nella Waybar che mostra cosa fa Claude Code.
 
   claude-mascot bar             modulo Waybar (continuo): stampa lo stato animato in JSON
   claude-mascot click         clic sul personaggio: modifiche in diretta, o vai a Claude Code
@@ -40,6 +40,7 @@ TERMINALS = re.compile(r"kitty|alacritty|foot|wezterm|konsole|ghostty|terminal|x
 
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "claude-mascot/config.json"
 CFG = {
+    "look": "sprout",          # aspetto: sprout (germoglio verde), onion (cipolla bianca), tropea (cipolla rossa)
     "workspace": None,         # numero: le finestre di Claude Code vengono spostate li'; null = restano dove sono
     "launchers": [["Claude Code", "claude"], ["Claude Code  ·  riprendi l'ultima sessione", "claude -c"]],
     "rofi_theme": "",          # file .rasi facoltativo per il menu di avvio
@@ -61,13 +62,33 @@ STALE_S = 12 * 3600         # sessioni mai chiuse (terminale ucciso) dimenticate
 # ================================================================== sprite (pixel art)
 W, H = 24, 11               # griglia; ogni pixel = 2 px sullo schermo -> 48x22
 PX = 2
-ACCENT, ACCENT_D, EYE = "#5fcf6f", "#3a9a50", "#10241a"     # accento dei pannelli, occhi
 GREY, GREY_D = "#6e7078", "#4a4b52"
 RED, RED_L = "#ff5f4a", "#ffc2b8"
 WHITE = "#f2efe8"
 
-GREEN, GREEN_D, GREEN_L = "#5fcf6f", "#3a9a50", "#b4f5ac"
-LEAF, LEAF_D = "#9be84f", "#5aa836"
+# aspetti: corpo, ombra, riflesso, foglie (chiaro, scuro), radici, occhi; poi i colori dei pannelli
+LOOKS = {
+    "sprout": dict(color="#5fcf6f", shade="#3a9a50", light="#b4f5ac", leaf="#9be84f", leaf_d="#5aa836", root="#d9b27c",
+                   root_d="#a67c4a", eye="#10241a", accent="#5fcf6f", accent_d="#3a9a50", user="#c6f24e", reply="#b4f5ac",
+                   ai="#5fd0b0", back="#0a0f0b", select="#2fa58a", line="#24332a", track="#18211b", user_t="#dcf79a",
+                   edit_t="#9fe0a8", entry="#101812", entry_t="#eef5ee"),
+    "onion": dict(color="#f2efe8", shade="#aeaaa0", rib="#d3cfc5", light="#ffffff", leaf="#dfe8cf", leaf_d="#a9b894", root="#cfc8b8",
+                  root_d="#8f897c", eye="#1b1b20", accent="#f2efe8", accent_d="#8d8a84", user="#ffffff", reply="#d8d4ca",
+                  ai="#a99cff", back="#060607", select="#6f66b8", line="#2b2b30", track="#1a1a1d", user_t="#ffffff",
+                  edit_t="#d8d4ca", entry="#0e0e10", entry_t="#f7f5f0"),
+    "tropea": dict(color="#b93a78", shade="#7d1f50", rib="#9a2c64", light="#f3a9cb", leaf="#8fd068", leaf_d="#e9dfe4", root="#ead9c4",
+                   root_d="#a88f78", eye="#22040f", accent="#e0609c", accent_d="#8f2f60", user="#ffb3d4", reply="#f3c6da",
+                   ai="#b79cff", back="#0f070b", select="#9a3f70", line="#3a2230", track="#23141c", user_t="#ffd0e4",
+                   edit_t="#f0a3c6", entry="#180c12", entry_t="#fbeef4"),
+}
+if CFG["look"] not in LOOKS:
+    print(f"claude-mascot: look {CFG['look']!r} sconosciuto, uso sprout ({', '.join(LOOKS)})", file=sys.stderr)
+    CFG["look"] = "sprout"
+LOOK = LOOKS[CFG["look"]]
+ONION = CFG["look"] != "sprout"
+GREEN, GREEN_D, GREEN_L = LOOK["color"], LOOK["shade"], LOOK["light"]
+LEAF, LEAF_D, EYE = LOOK["leaf"], LOOK["leaf_d"], LOOK["eye"]
+ACCENT, ACCENT_D = LOOK["accent"], LOOK["accent_d"]
 
 # Root: un germoglio con le radici. Tre pose per schiacciarsi e allungarsi nei salti
 BODY = {
@@ -89,7 +110,7 @@ BODY = {
                "..XXXXXXXXXX..",
                "...SSSSSSSS..."],
 }
-ROOT, ROOT_D = "#d9b27c", "#a67c4a"
+ROOT, ROOT_D = LOOK["root"], LOOK["root_d"]
 CHEEK = "#ff9db0"
 ROOTS = {"a": (2, 5, 8, 11), "b": (3, 6, 7, 10)}     # le radichette, alternate per camminare
 # foglioline: (x, y) rispetto alla cima della testa; L chiaro, D scuro
@@ -100,6 +121,37 @@ LEAVES = {
     "up":    {"L": [(-2, -4), (-2, -3), (-1, -3), (2, -4), (2, -3), (1, -3)], "D": [(-1, -2), (1, -2), (0, -1)]},
     "wilt":  {"L": [(-3, -1), (-4, 0), (-2, -2)], "D": [(-1, -2), (0, -2), (0, -1)]},
 }
+if ONION:                                       # il bulbo: collo stretto, pancia tonda, germogli corti
+    BODY = {
+        "normal": ["......XX......",
+                   ".....XXXX.....",
+                   "...XXXXXXXX...",
+                   "..XXXXXXXXXX..",
+                   "..XXXXXXXXXX..",
+                   "...XXXXXXXX...",
+                   "....SSSSSS...."],
+        "squash": ["......XX......",
+                   "....XXXXXX....",
+                   "..XXXXXXXXXX..",
+                   ".XXXXXXXXXXXX.",
+                   "..XXXXXXXXXX..",
+                   "...SSSSSSSS..."],
+        "tall":   ["......XX......",
+                   ".....XXXX.....",
+                   "....XXXXXX....",
+                   "...XXXXXXXX...",
+                   "...XXXXXXXX...",
+                   "...XXXXXXXX...",
+                   "....SSSSSS...."],
+    }
+    ROOTS = {"a": (4, 6, 7, 9), "b": (3, 5, 8, 10)}
+    LEAVES = {
+        "open":  {"L": [(-2, -3), (-2, -2), (1, -3), (1, -2)], "D": [(-1, -1), (0, -1)]},
+        "left":  {"L": [(-3, -2), (-2, -2), (0, -3), (0, -2)], "D": [(-1, -1), (0, -1)]},
+        "right": {"L": [(-1, -3), (-1, -2), (1, -2), (2, -2)], "D": [(-1, -1), (0, -1)]},
+        "up":    {"L": [(-1, -3), (-1, -2), (0, -2), (0, -3)], "D": [(-1, -1), (0, -1)]},
+        "wilt":  {"L": [(-2, -1), (-3, 0)], "D": [(-1, -1), (0, -1)]},
+    }
 
 
 def _mascot(px: dict, dy=0, eyes="center", blink=False, pose="normal", leaf="open", smile=False, wink=False, roots="a",
@@ -116,17 +168,21 @@ def _mascot(px: dict, dy=0, eyes="center", blink=False, pose="normal", leaf="ope
         for c, ch in enumerate(row):
             if ch != ".":
                 px[(c, top + r)] = shade if ch == "S" else color
+        if ONION and awake and row.count("X") > 4:       # le venature della buccia, curve come meridiani
+            left, wide = row.index("X"), row.count("X")
+            for x in (left + 1 + (wide > 10), left + wide - 2 - (wide > 10), left + wide - 1):
+                px[(x, top + r)] = LOOK["rib"]
     for kind, col in (("L", LEAF if awake else GREY), ("D", LEAF_D if awake else GREY_D)):
         for x, y in LEAVES[leaf][kind]:
             px[(7 + x, top + y)] = col
     if awake:
-        px[(4, top + 1)] = GREEN_L              # riflesso
-        px[(3, top + 1 + (pose != "squash"))] = GREEN_L
-    ey = top + 2
+        for q in ((5, 1), (4, 2)) if ONION else ((4, 1), (3, 1 + (pose != "squash"))):
+            px[(q[0], top + q[1])] = GREEN_L    # riflesso
+    ey = top + 2 + (ONION and pose != "squash")
     shift = {"center": 0, "left": -1, "right": 1, "up": 0}[eyes]
     if eyes == "up":
         ey -= 1
-    for x in (4 + shift, 9 + shift):
+    for x in (4 + ONION + shift, 9 - ONION + shift):
         if blink or (wink and x > 7):
             px[(x, ey + 1)] = EYE
             if wink:                            # occhiolino: una lineetta
@@ -135,7 +191,7 @@ def _mascot(px: dict, dy=0, eyes="center", blink=False, pose="normal", leaf="ope
             px[(x, ey)] = px[(x, ey + 1)] = EYE
     if smile:
         px[(6, ey + 2)] = px[(7, ey + 2)] = EYE
-        px[(2, ey + 2)] = px[(11, ey + 2)] = CHEEK
+        px[(2 + ONION, ey + 2)] = px[(11 - ONION, ey + 2)] = CHEEK
     elif awake:
         px[(6 + shift, ey + 2)] = px[(7 + shift, ey + 2)] = shade     # bocca
     for q in [q for q in px if not (0 <= q[0] < W and 0 <= q[1] < H)]:
@@ -151,7 +207,7 @@ def _prompt(px: dict, cursor: bool):
         px[(22, 8)] = px[(23, 8)] = GREEN_L
 
 
-def _ok(px: dict, n: int, color=GREEN):
+def _ok(px: dict, n: int, color=ACCENT):
     """OK verde come all'avvio di Linux; n = quante lettere si vedono."""
     for x0, rows in ((16, ("XXX", "X.X", "X.X", "X.X", "XXX")), (20, ("X.X", "X.X", "XX.", "X.X", "X.X")))[:n]:
         for y, row in enumerate(rows):
@@ -210,7 +266,7 @@ def frames() -> dict[str, list[dict]]:
         if i < 8:
             _soil(px, burst=max(0, i - 5))
         else:
-            _ok(px, i - 7, GREEN if i % 8 else GREEN_L)
+            _ok(px, i - 7, ACCENT if i % 8 else GREEN_L)
         out["done"].append(px)
     for i in range(4):                          # ha bisogno di te: salta e lampeggia un "!"
         px = {}
@@ -602,8 +658,8 @@ def cmd_set(state: str) -> None:
 
 
 # ================================================================== colori del pannello
-USER_C, REPLY_C, AI_C = "#c6f24e", "#b4f5ac", "#5fd0b0"     # tue richieste, risposte, modello locale e web
-BACK, SELECT = "#0a0f0b", "#2fa58a"                         # sfondo, testo selezionato
+USER_C, REPLY_C, AI_C = LOOK["user"], LOOK["reply"], LOOK["ai"]     # tue richieste, risposte, modello locale e web
+BACK, SELECT = LOOK["back"], LOOK["select"]                        # sfondo, testo selezionato
 
 
 _TOWER_CACHE: dict = {}
@@ -1170,13 +1226,13 @@ def cmd_watch(mini: bool = False) -> None:
     entry.set_placeholder_text("scrivi a Claude Code e premi Invio")
     entry.set_name("mascot-entry")
     css = Gtk.CssProvider()
-    css.load_from_data(b"""
-        #mascot-entry { background: #101812; color: #eef5ee; caret-color: #5fcf6f;
-            border: none; border-top: 1px solid #5fcf6f; border-radius: 0;
+    css.load_from_data(("""
+        #mascot-entry { background: %(entry)s; color: %(entry_t)s; caret-color: %(accent)s;
+            border: none; border-top: 1px solid %(accent)s; border-radius: 0;
             padding: 8px 12px; font-family: "JetBrainsMono Nerd Font"; font-size: 11px; box-shadow: none; }
         #mascot-entry:disabled { color: #6e7078; }
-        window { background: #0a0f0b; }
-    """)
+        window { background: %(back)s; }
+    """ % LOOK).encode())
     Gtk.StyleContext.add_provider_for_screen(win.get_screen(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     if mini:
         entry.set_placeholder_text("scrivi a Claude Code e premi Invio  ·  inizia con ! per un comando della shell (es. !ls)")
@@ -1342,7 +1398,7 @@ def cmd_watch(mini: bool = False) -> None:
             ic, col = ICON.get(it["kind"], ("·", GREY))
             font(cr, 9); cr.set_source_rgb(*rgb(GREY_D)); cr.move_to(10, y + IH - 5); cr.show_text(it["t"] or "  ")
             font(cr, 11, it["kind"] == "user"); cr.set_source_rgb(*rgb(col)); cr.move_to(46, y + IH - 5); cr.show_text(ic)
-            tcol = {"user": "#dcf79a", "edit": "#9fe0a8", "reply": "#d6dae4", "sep": GREY}.get(it["kind"], "#9a9ca4")
+            tcol = {"user": LOOK["user_t"], "edit": LOOK["edit_t"], "reply": "#d6dae4", "sep": GREY}.get(it["kind"], "#9a9ca4")
             font(cr, 10.5, it["kind"] == "user"); cr.set_source_rgb(*rgb(tcol))
             cr.move_to(60, y + IH - 5); cr.show_text(fit(cr, it["text"], FW - 74))
         cr.restore()
@@ -1352,7 +1408,7 @@ def cmd_watch(mini: bool = False) -> None:
         if total > h:                                    # barra di scorrimento
             cr.set_source_rgba(*rgb(WHITE), 0.18)
             cr.rectangle(FW - 5, TOP + st["scroll"] / total * h, 3, max(10, h / total * h)); cr.fill()
-        cr.set_source_rgb(*rgb("#24332a")); cr.move_to(FW + 0.5, 6); cr.line_to(FW + 0.5, WH - BOT); cr.stroke()
+        cr.set_source_rgb(*rgb(LOOK["line"])); cr.move_to(FW + 0.5, 6); cr.line_to(FW + 0.5, WH - BOT); cr.stroke()
 
     # ---- selezione del testo: ogni vista registra le righe disegnate, il mouse sceglie (riga, colonna)
     ts = {"key": None, "a": None, "b": None, "rows": [], "get": None, "drag": False, "ask": []}
@@ -1573,7 +1629,7 @@ def cmd_watch(mini: bool = False) -> None:
 
     def draw_map(cr, v0):
         n = max(len(st["lines"]), 1)                    # mappa: tutte le modifiche a questo file
-        cr.set_source_rgb(*rgb("#18211b")); cr.rectangle(WW - 10, TOP, 6, WH - TOP - BOT); cr.fill()
+        cr.set_source_rgb(*rgb(LOOK["track"])); cr.rectangle(WW - 10, TOP, 6, WH - TOP - BOT); cr.fill()
         text = "\n".join(st["lines"])
         for e in act.items:
             if e["kind"] == "edit" and e["file"] == st["file"] and e.get("new"):
@@ -1699,7 +1755,7 @@ def cmd_watch(mini: bool = False) -> None:
             FW = 380 if WW >= 1100 else 270     # piu' stretta quando ci sono i grafici aperti
             CX = FW + 1
         cr.set_source_rgb(*rgb(BACK)); cr.paint()
-        cr.set_source_rgb(*rgb("#24332a")); cr.set_line_width(1)
+        cr.set_source_rgb(*rgb(LOOK["line"])); cr.set_line_width(1)
         cr.move_to(0, TOP - 6.5); cr.line_to(WW, TOP - 6.5); cr.stroke()
         draw_feed(cr)
         draw_code(cr)

@@ -67,6 +67,22 @@ def test_sprites():
     assert "#custom-claude.thinking-0" in cm.CSS.read_text() and (cm.SHARE / "idle-0.svg").exists()
 
 
+def test_looks():
+    cfg = Path(TMP.name) / "cfg/claude-mascot/config.json"
+    cfg.parent.mkdir(parents=True)
+    n = {k: len(v) for k, v in cm.frames().items()}
+    seen = set()
+    for look in ("sprout", "onion", "tropea", "boh"):
+        cfg.write_text(json.dumps({"look": look}))
+        m = load("m_" + look, "claude-mascot")
+        fr = m.frames()
+        assert {k: len(v) for k, v in fr.items()} == n                  # stesse animazioni per tutti
+        assert all(0 <= x < m.W and 0 <= y < m.H for f in sum(fr.values(), []) for x, y in f)
+        seen.add(m._svg(fr["idle"][0]))
+    cfg.unlink()
+    assert len(seen) == 3                                               # "boh" ricade sul germoglio
+
+
 def test_install_keeps_other_hooks():
     mine = {"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "beep"}]}]}}
     once = inst.with_mascot(json.loads(json.dumps(mine)), "/b/claude-mascot")

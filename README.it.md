@@ -8,6 +8,16 @@
 
 Root è un germoglio, quindi ha le radici. È anche un utente Linux, quindi ti aspetta accanto al prompt `#`. Saltella mentre Claude lavora, si infila sottoterra e salta fuori con un `OK` quando ha finito, salta con un punto esclamativo rosso quando serve un permesso e appassisce quando non ci sono sessioni aperte.
 
+Ha tre aspetti con le stesse animazioni, e i pannelli prendono gli stessi colori. Si sceglie con `"look"` in `~/.config/claude-mascot/config.json`, poi `claude-mascot gen` e `pkill -USR2 waybar`:
+
+- `sprout`: il germoglio verde qui sopra, quello di partenza
+- `onion`: una cipolla bianca
+
+  ![Le animazioni della cipolla bianca](docs/states-onion.gif)
+- `tropea`: una cipolla rossa di Tropea
+
+  ![Le animazioni della cipolla di Tropea](docs/states-tropea.gif)
+
 - **Super+H**: pannello grande, con la cronologia a sinistra e il codice in diretta a destra.
 - **Super+J**: striscia lunga e bassa sotto la barra, che lascia visibili le altre finestre.
 - **Rispondi dal pannello**: scrivi nella casella e premi Invio. Con `!` all'inizio esegui un comando della shell.

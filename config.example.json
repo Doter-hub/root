@@ -1,4 +1,5 @@
 {
+  "look": "sprout",
   "workspace": 10,
   "launchers": [
     ["Claude Code", "claude"],

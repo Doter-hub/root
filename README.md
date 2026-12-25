@@ -8,6 +8,20 @@
 
 Root is a sprout, so it has roots. It's also a Linux user, so it waits for you next to a `#` prompt. It hops while Claude works, dives underground and pops back up with an `OK` when the job is done, jumps with a red exclamation mark when Claude needs your permission, and wilts when no session is open.
 
+## Looks
+
+Same animations, three looks. The panels change colour to match. Set `look` in the [config](#configure).
+
+**`sprout`**: the green sprout above, the default.
+
+**`onion`**: a white onion, with white panels.
+
+![The white onion's animations](docs/states-onion.gif)
+
+**`tropea`**: a red onion from Tropea, with magenta panels.
+
+![The Tropea onion's animations](docs/states-tropea.gif)
+
 ## The big panel: Super+H
 
 ![History on the left, live code on the right](docs/super-h.png)
@@ -66,6 +80,7 @@ Optional. Copy [`config.example.json`](config.example.json) to `~/.config/claude
 
 | Setting | Meaning |
 |---|---|
+| `look` | `sprout`, `onion` or `tropea`. Afterwards run `claude-mascot gen` and reload Waybar (`pkill -USR2 waybar`) |
 | `workspace` | Move Claude Code windows to this workspace. `null` leaves them where they are |
 | `launchers` | Entries of the menu shown when Claude Code isn't running: `[label, command]` |
 | `rofi_theme` | A `.rasi` theme for that menu |
